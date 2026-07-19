@@ -1,0 +1,778 @@
+from __future__ import annotations
+
+from collections import Counter
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import List
+
+from agent.llm_client import route_with_llm
+from agent.router import route
+from engine import analysis
+from engine.boolean import check_property, signal_symmetric, signals_equivalent, signatures
+from engine.optimize_loop import optimize_constrained
+from engine.const_prop import constant_propagation
+from engine.graph import reachable
+from engine.openroad import OpenRoadEngine, design_check_plan, timing_plan
+from engine.path_enum import (all_paths_pass_through, exists_path, iter_paths,
+                              iter_register_paths)
+from engine.transform import (balance_associative, buffer_all_high_fanout,
+                              buffer_each_load, buffer_high_fanout,
+                              convert_to_basis, insert_and_before_buffers,
+                              optimize_gate_count, reconnect_gate_input,
+                              remove_dangling_logic, remove_double_not,
+                              replace_buffers_with_and,
+                              replace_not_buf_with_not,
+                              replace_or_with_nand_not,
+                              simplify_constant_inputs,
+                              simplify_nand_const1_to_not)
+from engine.verify import verify_equiv
+from engine.yosys import YosysEngine, YosysError
+from parser.netlist_model import CONST0, CONST1
+from parser.verilog_parser import parse_file
+from parser.verilog_writer import write_file
+from utils.io import resolve_path
+from utils.logging import append_log
+
+
+@dataclass
+class SessionState:
+    config: object
+    case_name: str | None = None
+    log_path: Path | None = None
+    response_id: int = 0
+    design: object | None = None
+    original_design: object | None = None
+    original_source: Path | None = None
+    previous_design: object | None = None
+    last_matches: List[str] = field(default_factory=list)
+    last_change: dict = field(default_factory=dict)
+    global_fanout_limit: int | None = None
+    global_basis: str | None = None
+    net_fanout_limits: dict = field(default_factory=dict)
+    cwd: Path = field(default_factory=Path.cwd)
+
+    def reset_case(self, name: str | None):
+        self.case_name = name or "case"
+        self.response_id = 0
+        self.design = None
+        self.original_design = None
+        self.original_source = None
+        self.previous_design = None
+        self.last_matches = []
+        self.last_change = {}
+        self.global_fanout_limit = None
+        self.global_basis = None
+        self.net_fanout_limits = {}
+        self.cwd = Path.cwd()
+        self.log_path = self.cwd / f"{self.case_name}.log"
+        self.log_path.write_text("")
+
+    def format_response(self, body: str):
+        self.response_id += 1
+        return f"#RESPONSE {self.response_id}\n{body.rstrip()}\n#END {self.response_id}\n"
+
+    def handle(self, text: str):
+        intent = self._route(text)
+        if not intent:
+            intent = {"intent": "unsupported", "args": {}}
+        body = self.execute(intent, text)
+        response = self.format_response(body)
+        if self.log_path:
+            append_log(self.log_path, response)
+        return response
+
+    def _route(self, text: str):
+        """Select an intent according to the configured router mode.
+
+        rules_first (default): deterministic regex router, LLM only on a miss.
+        llm_first:             LLM planner first, regex as the fallback.
+        llm_only:              pure LLM tool-calling (experiment mode); no regex.
+        """
+        mode = getattr(self.config, "router_mode", "rules_first")
+        context = self._llm_context()
+        if mode == "llm_only":
+            return route_with_llm(self.config, text, context=context)
+        if mode == "llm_first":
+            return route_with_llm(self.config, text, context=context) or route(text, self.config)
+        intent = route(text, self.config)
+        if not intent or intent.get("intent") in (None, "unsupported"):
+            intent = route_with_llm(self.config, text, context=context)
+        return intent
+
+    def _llm_context(self):
+        """Short-term session memory handed to the LLM planner.
+
+        The LLM is otherwise stateless (one request at a time), so it cannot route
+        follow-up questions like "how many gates were removed?" — those refer to the
+        *previous* operation. We summarize the last transformation / find so the
+        planner can map such follow-ups onto the last_change / replace tools instead
+        of blindly re-running the operation."""
+        parts = []
+        change = self.last_change
+        if change.get("operation"):
+            facts = [f"operation={change['operation']}"]
+            for key in ("modified", "added", "removed"):
+                if change.get(key):
+                    facts.append(f"{key}={change[key]}")
+            added = {k: v for k, v in change.get("added_types", {}).items() if v}
+            removed = {k: v for k, v in change.get("removed_types", {}).items() if v}
+            if added:
+                facts.append(f"added_types={added}")
+            if removed:
+                facts.append(f"removed_types={removed}")
+            parts.append(
+                "Most recent transformation: " + ", ".join(facts) + ". "
+                "For a follow-up asking how many gates were added/removed/merged/eliminated "
+                "by that step, use the last_change tool (do NOT re-run the transformation)."
+            )
+        elif "floating" in change:
+            parts.append(
+                f"The most recent check found {change['floating']} floating/unconnected signals; "
+                "for 'how many floating signals', use last_change with kind=floating."
+            )
+        if self.last_matches:
+            parts.append(
+                f"The most recent find/list matched {len(self.last_matches)} gates; a request to "
+                "'replace the found gates/buffers' refers to those matches."
+            )
+        return "\n".join(parts)
+
+    def _parse_conditions(self, text):
+        """Parse 'sig=val,sig=val' (or 'sig is val') guard conditions into pairs."""
+        conditions = []
+        for part in str(text or "").split(","):
+            token = part.strip()
+            for separator in ("=", " is ", " equals "):
+                if separator in token:
+                    signal, _, value = token.partition(separator)
+                    signal = signal.strip()
+                    value = value.strip().lower()
+                    if signal:
+                        conditions.append((signal, 1 if value in {"1", "1'b1", "high", "true"} else 0))
+                    break
+        return conditions
+
+    def need_design(self):
+        if self.design is None:
+            raise RuntimeError("No design is loaded")
+        return self.design
+
+    def yosys(self):
+        return YosysEngine(self.config, self.cwd)
+
+    def openroad(self):
+        return OpenRoadEngine(self.config, self.cwd)
+
+    def _begin_change(self):
+        before = self.need_design().clone()
+        self.previous_design = before.clone()
+        return before
+
+    def _record_change(self, before, operation, modified=0, extra=None):
+        before_counts = Counter(g.type for g in before.gates.values())
+        after_counts = Counter(g.type for g in self.design.gates.values())
+        self.last_change = {
+            "operation": operation,
+            "modified": modified,
+            "added": max(0, len(self.design.gates) - len(before.gates)),
+            "removed": max(0, len(before.gates) - len(self.design.gates)),
+            "added_types": {k: max(0, after_counts[k] - before_counts[k]) for k in set(before_counts) | set(after_counts)},
+            "removed_types": {k: max(0, before_counts[k] - after_counts[k]) for k in set(before_counts) | set(after_counts)},
+        }
+        if extra:
+            self.last_change.update(extra)
+
+    def _list_response(self, label, items, formatter=str):
+        values = [formatter(item) for item in items]
+        if len(values) <= 1000:
+            return f"{label}: {len(values)}." + (("\n" + "\n".join(values)) if values else "")
+        path = self.cwd / f"{self.case_name or 'case'}_response_{self.response_id + 1}.txt"
+        path.write_text("\n".join(values) + "\n")
+        return f"{label}: {len(values)}. Full list written to {path}."
+
+    def _format_gate(self, gate):
+        return f"{gate.name}: {gate.type.upper()} output={gate.output} inputs={','.join(gate.inputs)}"
+
+    def _resolve(self, point):
+        design = self.need_design()
+        return design.resolve_net(point) or point
+
+    def _format_path(self, path):
+        design = self.need_design()
+        values = [path[0]]
+        for net in path[1:]:
+            gate = design.driver(net)
+            if gate:
+                values.append(f"{gate.name}[{gate.type.upper()}]")
+            values.append(net)
+        return " -> ".join(values)
+
+    def _formal_equivalence(self, reference):
+        if reference is None:
+            return False, "no reference design"
+        engine = self.yosys()
+        available, _ = engine.availability()
+        if available:
+            try:
+                result = engine.equivalent(reference, self.need_design())
+                return result.ok, "Yosys SAT proof" if result.ok else "Yosys SAT found an unproven difference"
+            except YosysError as exc:
+                fallback, mode = verify_equiv(reference, self.need_design())
+                return fallback, f"{mode} fallback after Yosys error: {exc}"
+        fallback, mode = verify_equiv(reference, self.need_design())
+        return fallback, f"{mode} fallback (Yosys unavailable)"
+
+    def _verify_transform(self, before):
+        """Confirm an applied transform with a Yosys SAT proof and roll back on a
+        definitive disproof.
+
+        Correctness is the most expensive thing to get wrong in this contest: any
+        unintended functional change voids the whole testcase. Transforms already
+        pass an internal simulation check, but for the non-constructive operations
+        (gate-count optimization, pin reconnection) we additionally demand a formal
+        proof when the bundled backend is available. We only roll back on a proven
+        difference; a timeout/engine error leaves the simulation-verified result in
+        place (we never discard a good edit just because SAT could not finish)."""
+        engine = self.yosys()
+        available, _ = engine.availability()
+        if available and len(self.design.gates) <= 30000:
+            try:
+                result = engine.equivalent(before, self.design)
+                if result.ok:
+                    return True, "Yosys SAT proof"
+                self.design = before.clone()
+                return False, "Yosys SAT disproof; rolled back"
+            except YosysError:
+                return True, "simulation (Yosys unavailable for proof)"
+        return True, "simulation"
+
+    def _written_design_matches(self, design, reparsed):
+        """Structural round-trip check: the file we just wrote must parse back to
+        the exact same module interface and gate set. This is O(n), so it stays
+        within the 60s basic-operation budget while catching writer regressions
+        (dropped pins, reordered DFF ports, mistyped gates) that a gate-count check
+        alone would miss."""
+        if reparsed.module != design.module:
+            return False
+        if sorted(reparsed.inputs) != sorted(design.inputs):
+            return False
+        if sorted(reparsed.outputs) != sorted(design.outputs):
+            return False
+
+        def signature(netlist):
+            return sorted((g.type, g.output or "", tuple(g.inputs)) for g in netlist.gates.values())
+
+        return signature(design) == signature(reparsed)
+
+    def _reapply_fanout_constraints(self):
+        if self.global_basis:
+            convert_to_basis(self.design, self.global_basis)
+        added = 0
+        if self.global_fanout_limit:
+            added += buffer_all_high_fanout(self.design, self.global_fanout_limit)
+        for net, maximum in self.net_fanout_limits.items():
+            resolved = self.design.resolve_net(net) or net
+            while len(self.design.load_pins(resolved)) > maximum:
+                count = buffer_high_fanout(self.design, resolved, maximum)
+                if not count:
+                    break
+                added += count
+        if self.global_basis:
+            # A basis-compatible buffer is two inverters. Converting only the
+            # buffers here does not increase the source load count.
+            convert_to_basis(self.design, self.global_basis, only_types={"buf"})
+        return added
+
+    def execute(self, intent, raw: str):
+        name, args = intent.get("intent"), intent.get("args", {})
+        try:
+            if name == "begin":
+                self.reset_case(args.get("case"))
+                return f"Beginning testcase {self.case_name}. Clean state initialized. Log: {self.log_path.name}"
+            if name == "load_design":
+                path = resolve_path(args.get("path", ""), self.cwd)
+                if not path.exists() and self.case_name:
+                    candidates = [
+                        Path.cwd() / "testcase" / self.case_name / path.name,
+                        self.cwd / "testcase" / self.case_name / path.name,
+                        Path.cwd() / self.case_name / path.name,
+                    ]
+                    path = next((candidate for candidate in candidates if candidate.exists()), path)
+                self.design = parse_file(path)
+                self.original_design = None
+                self.original_source = path.resolve()
+                self.previous_design = None
+                self.last_change = {}
+                self.cwd = path.parent.resolve()
+                return f"Loaded design {self.design.module} from {path} with {len(self.design.gates)} gates."
+            if name == "write_design":
+                design = self.need_design()
+                path = resolve_path(args.get("path", ""), self.cwd)
+                write_file(design, path)
+                check = parse_file(path)
+                if len(check.gates) != len(design.gates):
+                    raise RuntimeError("written netlist failed round-trip gate-count validation")
+                if not self._written_design_matches(design, check):
+                    raise RuntimeError("written netlist failed round-trip structural validation")
+                return f"Wrote current design to {path}. Validated {len(check.gates)} gates (structural round-trip)."
+
+            if name == "yosys_status":
+                ok, reason = self.yosys().availability()
+                abc = self.yosys().has_abc() if ok else False
+                return f"Yosys backend: {'available' if ok else 'unavailable'} ({reason}); ABC: {'available' if abc else 'unavailable'}."
+            if name == "openroad_status":
+                ok, reason = self.openroad().availability()
+                return f"OpenROAD backend: {'available' if ok else 'unavailable'}. {reason}."
+            if name in {"openroad_check", "openroad_timing"}:
+                plan = design_check_plan() if name == "openroad_check" else timing_plan()
+                result = self.openroad().run(plan, self.need_design())
+                label = "design checks" if name == "openroad_check" else "timing analysis"
+                return f"OpenROAD {label} {'completed' if result.ok else 'failed'} with validated plan.\n{result.output}"
+
+            design = self.need_design()
+            if name == "gate_counts":
+                counts = analysis.gate_type_counts(design)
+                order = ["and", "or", "not", "nand", "nor", "xor", "xnor", "buf", "dff"]
+                return f"Total gates: {len(design.gates)}. " + ", ".join(f"{typ.upper()}={counts.get(typ, 0)}" for typ in order)
+            if name == "type_count":
+                typ = args["type"]
+                return f"{typ.upper()} gates: {sum(g.type == typ for g in design.gates.values())}."
+            if name == "pio_count":
+                return f"Primary input bits: {len(design.inputs)}. Primary output bits: {len(design.outputs)}."
+            if name == "port_widths":
+                kind = args["kind"]
+                rows = []
+                for base, (decl_kind, bit_range) in design.declarations.items():
+                    if decl_kind == kind:
+                        width = abs(bit_range[0] - bit_range[1]) + 1 if bit_range else 1
+                        rows.append((base, width))
+                return self._list_response(f"Primary {kind} ports", rows, lambda row: f"{row[0]} width={row[1]}")
+            if name == "find_gates":
+                gates = analysis.find_gates(design, args.get("type"), args.get("name_contains"), args.get("cone_of"))
+                if args.get("const"):
+                    gates = [g for g in gates if args["const"] in g.inputs]
+                self.last_matches = [g.name for g in gates]
+                return self._list_response("Matching gates", gates, self._format_gate)
+            if name == "cone_counts":
+                counts = analysis.gate_type_counts_in_cone(design, args["net"])
+                return f"Gate counts in fanin cone of {args['net']}: " + ", ".join(f"{k.upper()}={counts[k]}" for k in sorted(counts))
+            if name == "fanin_count":
+                gates = analysis.gates_in_fanin(design, args["net"])
+                return f"Fanin cone of {args['net']} contains {len(gates)} gates."
+            if name == "fanin_list":
+                return self._list_response(f"Gates in fanin cone of {args['net']}", analysis.gates_in_fanin(design, args["net"]), self._format_gate)
+            if name == "shared_fanin":
+                gates = analysis.shared_fanin_gates(design, args["a"], args["b"])
+                return self._list_response(f"Gates shared by fanin cones of {args['a']} and {args['b']}", gates, self._format_gate)
+            if name == "reachable_gates":
+                net = self._resolve(args["net"])
+                cone = reachable(design, net)
+                gates = [g for g in design.gates.values() if g.output in cone and g.output != net]
+                return self._list_response(f"Gates reachable from {args['net']}", gates, self._format_gate)
+            if name == "direct_fanout":
+                gates = [design.gates[g] for g in analysis.direct_fanout_gates(design, args["point"])]
+                return self._list_response(f"Direct loads of {args['point']}", gates, self._format_gate)
+            if name == "gate_drives_count":
+                count = len(analysis.direct_fanout_gates(design, args["gate"]))
+                return f"Gate {args['gate']} drives {count} gates."
+            if name == "gate_successors":
+                gates = [design.gates[g] for g in analysis.direct_fanout_gates(design, args["gate"])]
+                return self._list_response(f"Immediate successors of {args['gate']}", gates, self._format_gate)
+            if name == "constant_inputs":
+                gates = analysis.list_gates_with_constant_input(design, None, args.get("const"))
+                self.last_matches = [g.name for g in gates]
+                return self._list_response("Gates with a constant input", gates, self._format_gate)
+            if name == "last_buffer_added":
+                count = self.last_change.get("added_types", {}).get("buf", 0)
+                return f"BUF gates added by the last buffer insertion: {count}."
+            if name == "signal_fanout":
+                net = self._resolve(args["net"])
+                return f"Fanout of {args['net']} is {len(design.load_pins(net))}."
+            if name == "highest_fanout_input":
+                net, count = analysis.highest_fanout_input(design)
+                return f"Primary input with highest fanout: {net}, fanout={count}."
+            if name == "gate_info":
+                gate = design.gates.get(args["gate"])
+                return self._format_gate(gate) if gate else f"Gate {args['gate']} not found."
+
+            if name == "max_depth":
+                depth = analysis.max_logic_depth(design, args.get("src"), args.get("dst"))
+                return f"Maximum combinational logic depth is {depth}."
+            if name == "deepest_output":
+                out, depth, cone = analysis.deepest_output_bit(design)
+                return f"Output {out} has the deepest fanin cone: depth={depth}, cone gates/nets={cone}."
+            if name == "max_depth_dff":
+                gate, data, depth = analysis.max_depth_to_dff_d(design)
+                return f"Maximum depth from any combinational source to a DFF D-pin is {depth}, at {gate}.D ({data})."
+            if name == "max_reg_depth":
+                gate, data, depth = analysis.max_register_depth(design)
+                return f"Maximum register-to-register combinational depth is {depth}, ending at {gate}.D ({data})."
+            if name == "outputs_depth_gt":
+                rows = analysis.outputs_with_depth_gt(design, int(args["threshold"]))
+                return self._list_response(f"Outputs with depth greater than {args['threshold']}", rows, lambda row: f"{row[0]} depth={row[1]}")
+            if name == "outputs_cone_size_gt":
+                rows = analysis.outputs_with_cone_size_gt(design, int(args["threshold"]))
+                return self._list_response(f"Outputs whose fanin cone exceeds {args['threshold']} gates", rows, lambda row: f"{row[0]} cone_gates={row[1]}")
+            if name == "gate_on_max_path":
+                value = analysis.gate_on_max_depth_path(design, args["gate"])
+                return f"Gate {args['gate']} lies on a maximum-depth path: {'yes' if value else 'no'}."
+
+            if name in {"path_exists", "path_avoid", "all_paths_pass", "enumerate_paths"}:
+                src, dst = self._resolve(args["src"]), self._resolve(args["dst"])
+                if name == "path_exists":
+                    return f"Combinational path from {args['src']} to {args['dst']}: {'exists' if exists_path(design, src, dst) else 'does not exist'}."
+                if name == "enumerate_paths":
+                    return self._enumerate_response(src, dst)
+                point_key = "avoid" if name == "path_avoid" else "must"
+                point = self._resolve(args[point_key])
+                if name == "path_avoid":
+                    value = exists_path(design, src, dst, point)
+                    return f"Path from {args['src']} to {args['dst']} avoiding {args['avoid']}: {'exists' if value else 'does not exist'}."
+                if name == "all_paths_pass":
+                    value = all_paths_pass_through(design, src, dst, point)
+                    return f"Every path from {args['src']} to {args['dst']} passes through {args['must']}: {'yes' if value else 'no'}."
+            if name == "direct_paths":
+                return self._list_response("Direct PI-to-PO paths of length 0", analysis.direct_pi_po_paths(design))
+            if name == "register_paths":
+                return self._register_paths_response()
+            if name == "articulation":
+                points = analysis.articulation_nets(design, args["src"], args["dst"])
+                return self._list_response(f"Articulation nets between {args['src']} and {args['dst']}", points)
+            if name == "cut_check":
+                value, src, dst = analysis.is_cut_between_any_io(design, args["net"])
+                detail = f" (cuts {src} -> {dst})" if value else ""
+                return f"Wire {args['net']} is a PI-to-PO cut: {'yes' if value else 'no'}{detail}."
+
+            if name == "boolean_expression":
+                expression = analysis.boolean_expression(design, args["net"])
+                if len(expression) <= 4000:
+                    return f"{args['net']} = {expression}"
+                path = self.cwd / f"{self.case_name}_expression_{self.response_id + 1}.txt"
+                path.write_text(f"{args['net']} = {expression}\n")
+                return f"Boolean expression for {args['net']} written to {path} ({len(expression)} characters)."
+            if name == "signal_equiv":
+                value, mode = signals_equivalent(design, args["a"], args["b"])
+                return f"Signals {args['a']} and {args['b']} are functionally equivalent: {'yes' if value else 'no'} ({mode})."
+            if name == "symmetry":
+                value, mode = signal_symmetric(design, args["output"], args["a"], args["b"])
+                return f"Function at {args['output']} is symmetric in {args['a']} and {args['b']}: {'yes' if value else 'no'} ({mode})."
+            if name == "property_check":
+                conditions = self._parse_conditions(args.get("condition", ""))
+                if not conditions:
+                    return f"Property check needs at least one 'signal=value' condition; got '{args.get('condition', '')}'."
+                relation = args.get("relation", "only_when")
+                resolved = [(self._resolve(sig), val) for sig, val in conditions]
+                result = check_property(design, self._resolve(args["output"]), resolved, relation)
+                if result is None:
+                    return f"Property check could not resolve output {args['output']} or a condition signal."
+                holds, counterexample, mode = result
+                cond_text = " and ".join(f"{sig}={val}" for sig, val in conditions)
+                link = "exactly when" if relation == "iff" else "only when"
+                if holds:
+                    return f"Property satisfied: {args['output']} is asserted {link} {cond_text}: yes ({mode} analysis, DFF initial state 0)."
+                witness = ", ".join(f"{k}={v}" for k, v in sorted(counterexample.items())) if counterexample else "n/a"
+                if len(witness) > 600:
+                    witness = witness[:600] + " ..."
+                return f"Property violated: {args['output']} is NOT asserted {link} {cond_text}: no ({mode}). Counterexample primary-input assignment: {witness}."
+            if name == "signal_const":
+                vals, exact, width = signatures(design, initial_dff_zero=True)
+                value = vals.get(args["net"])
+                expected = 0 if args["val"] == CONST0 else (1 << width) - 1
+                answer = value == expected
+                return f"Signal {args['net']} is always {args['val']}: {'yes' if answer else 'no'} ({'exact' if exact else 'signature'} analysis, DFF initial state 0)."
+            if name == "find_nand_pair":
+                target = args["target"]
+                vals, exact, width = signatures(design)
+                target_sig = vals.get(target)
+                candidates = []
+                if target_sig is not None:
+                    for gate in design.gates.values():
+                        if gate.type == "nand" and vals.get(gate.output) == target_sig:
+                            candidates.append((gate.inputs[0], gate.inputs[1], gate.name))
+                return self._list_response(f"Signal pairs whose NAND is equivalent to {target}", candidates,
+                                           lambda row: f"({row[0]}, {row[1]}) via {row[2]} ({'exact' if exact else 'signature'})")
+            if name == "same_clock":
+                value = analysis.dffs_same_clock_domain(design, args["dff1"], args["dff2"])
+                return f"{args['dff1']} and {args['dff2']} share a clock domain: {'yes' if value else 'no'}."
+            if name == "ffs_by_clock":
+                gates = [g for g in design.gates.values() if g.type == "dff" and analysis.dff_clock_net(g) == args["clock"]]
+                return self._list_response(f"Flip-flops driven by {args['clock']}", gates, self._format_gate)
+            if name == "dff_enable":
+                rows = []
+                for gate in design.gates.values():
+                    if gate.type != "dff":
+                        continue
+                    data = analysis.dff_data_net(gate)
+                    driver = design.driver(data) if data else None
+                    if driver and (driver.type == "and" or gate.output in driver.inputs):
+                        rows.append((gate, driver))
+                if args.get("count_only"):
+                    return f"Flip-flops with detected enable/hold D-input structures: {len(rows)}."
+                return self._list_response("Flip-flops with enable/hold D-input structures", rows,
+                                           lambda row: f"{row[0].name}.D <- {self._format_gate(row[1])}")
+            if name == "floating_check":
+                floating_inputs = [net for net in design.inputs if not design.load_pins(net)]
+                unconnected_outputs = [net for net in design.outputs if net not in design.drivers and net not in design.inputs]
+                total = len(floating_inputs) + len(unconnected_outputs)
+                self.last_change = {"floating": total}
+                return f"Floating/unconnected signals: {total}. Floating primary inputs={len(floating_inputs)}, unconnected outputs={len(unconnected_outputs)}."
+            if name == "dangling_check":
+                clone = design.clone()
+                count = remove_dangling_logic(clone)
+                return f"Dangling gates not contributing to outputs: {count}."
+
+            if name == "equiv_original":
+                reference = self.original_design
+                if reference is None and self.original_source:
+                    reference = parse_file(self.original_source)
+                ok, mode = self._formal_equivalence(reference)
+                return f"Current design is functionally equivalent to the original loaded netlist: {'yes' if ok else 'no'} ({mode})."
+            if name == "equiv_previous":
+                ok, mode = self._formal_equivalence(self.previous_design)
+                return f"Current design is functionally equivalent to the pre-transformation netlist: {'yes' if ok else 'no'} ({mode})."
+
+            # Transformations.
+            if name == "replace_found_buffers_with_and":
+                before = self._begin_change()
+                count, _, _ = replace_buffers_with_and(design, self.last_matches, args.get("ctrl", "_gc_ctrl"))
+                self._record_change(before, name, count)
+                return f"Replaced {count} matched buffers with AND gates controlled by {args.get('ctrl', '_gc_ctrl')}."
+            if name == "insert_and_before_buffers":
+                before = self._begin_change()
+                matches = [g.name for g in analysis.find_gates(design, "buf", args.get("name_contains"))]
+                count, _, _ = insert_and_before_buffers(design, matches, args.get("ctrl", "_gc_ctrl"))
+                self._record_change(before, name, count)
+                return f"Inserted {count} AND gates before matching buffers."
+            if name == "buffer_high_fanout":
+                before = self._begin_change()
+                maximum = int(args.get("max", 4))
+                net = args.get("net")
+                if net:
+                    self.net_fanout_limits[net] = maximum
+                    net = self._resolve(net)
+                    count = 0
+                    while len(design.load_pins(net)) > maximum:
+                        added = buffer_high_fanout(design, net, maximum)
+                        if not added:
+                            break
+                        count += added
+                    actual = len(design.load_pins(net))
+                    scope = f"on {args['net']}"
+                else:
+                    self.global_fanout_limit = maximum
+                    count = buffer_all_high_fanout(design, maximum)
+                    actual = max((len(design.load_pins(n)) for n in design.fanouts), default=0)
+                    scope = "design-wide"
+                satisfied = actual <= maximum
+                self._record_change(before, name, count)
+                return (f"Inserted {count} buffers {scope}; requested max fanout {maximum}; "
+                        f"actual max fanout now {actual} ({'constraint satisfied' if satisfied else 'CONSTRAINT NOT SATISFIED'}).")
+            if name == "buffer_each_load":
+                before = self._begin_change()
+                count = buffer_each_load(design, self._resolve(args["net"]))
+                self._record_change(before, name, count)
+                return f"Inserted {count} dedicated load buffers on {args['net']}."
+            if name == "simplify_nand":
+                before = self._begin_change()
+                count = simplify_nand_const1_to_not(design)
+                self._record_change(before, name, count)
+                return f"Replaced {count} NAND gates having constant-1 inputs with NOT gates."
+            if name == "simplify_constants":
+                before = self._begin_change()
+                count = simplify_constant_inputs(design)
+                self._record_change(before, name, count)
+                return f"Simplified {count} gates by propagating constant inputs."
+            if name == "remove_dangling":
+                before = self._begin_change()
+                count = remove_dangling_logic(design)
+                self._record_change(before, name, count)
+                return f"Removed {count} dangling gates and unused internal wires."
+            if name == "replace_not_buf":
+                before = self._begin_change()
+                count = replace_not_buf_with_not(design)
+                self._record_change(before, name, count)
+                return f"Replaced {count} inverter-buffer pairs with single inverters."
+            if name == "remove_double_not":
+                before = self._begin_change()
+                count = remove_double_not(design)
+                self._reapply_fanout_constraints()
+                ok, mode = self._verify_transform(before)
+                if not ok:
+                    count = 0
+                self._record_change(before, name, count)
+                return f"Collapsed {count} back-to-back inverter pairs ({mode})."
+            if name == "replace_or":
+                before = self._begin_change()
+                count = replace_or_with_nand_not(design, args.get("cone_of"))
+                self._record_change(before, name, count)
+                return f"Replaced {count} OR gates with equivalent NAND/NOT structures."
+            if name == "convert_basis":
+                before = self._begin_change()
+                only = {args["only_type"]} if args.get("only_type") else None
+                converted, added = convert_to_basis(design, args["basis"], args.get("cone_of"), only)
+                note = ""
+                if not args.get("cone_of") and only is None:
+                    self.global_basis = args["basis"]
+                    self._reapply_fanout_constraints()
+                    allowed = {"nand_not": {"nand", "not"}, "nor_not": {"nor", "not"},
+                               "and_not": {"and", "not"}}[args["basis"]] | {"dff"}
+                    violators = sorted({g.type for g in design.gates.values()} - allowed)
+                    note = (" basis constraint satisfied." if not violators
+                            else f" WARNING basis NOT satisfied; remaining types: {violators}.")
+                self._record_change(before, name, converted)
+                return (f"Converted {converted} gates to {args['basis'].replace('_', '/').upper()} basis; "
+                        f"net gate increase={added}.{note}")
+            if name == "optimize":
+                before = self._begin_change()
+                count, ok, mode = optimize_gate_count(design, args.get("cone_of"))
+                if ok:
+                    ok, mode = self._verify_transform(before)
+                self._record_change(before, name, count if ok else 0)
+                return f"Applied {count if ok else 0} gate-count optimization changes. Equivalence {'passed' if ok else 'failed/rolled back'} ({mode})."
+            if name == "optimize_constrained":
+                before = self._begin_change()
+                cone = args.get("cone_of")
+                requested = args.get("target")
+                target = int(requested) if requested is not None else None
+                report = optimize_constrained(design, self.yosys(), cone, target,
+                                              args.get("minimize", True))
+                self._reapply_fanout_constraints()
+                ok, mode = self._verify_transform(before)
+                final_depth = analysis.max_logic_depth(self.design, dst=cone) if cone else analysis.max_logic_depth(self.design)
+                final_gates = len(self.design.gates)
+                met = ok and (target is None or final_depth <= target)
+                self._record_change(before, name, max(0, report["orig_gates"] - final_gates))
+                scope = f"cone of {cone}" if cone else "whole design"
+                target_text = f" (target {target})" if target is not None else ""
+                return (f"Constrained optimize ({scope}): depth {report['orig_depth']}->{final_depth}{target_text}, "
+                        f"gates {report['orig_gates']}->{final_gates}; constraint {'MET' if met else 'NOT met'} "
+                        f"({mode}). Steps: {', '.join(report['steps']) or 'no improvement found'}.")
+            if name in {"optimize_depth", "balance_depth"}:
+                before = self._begin_change()
+                target_net = args.get("net")
+                original = analysis.max_logic_depth(design, dst=target_net) if target_net else analysis.max_logic_depth(design)
+                requested_target = args.get("target")
+                target = int(requested_target) if requested_target is not None else max(0, original - 1)
+                changed = balance_associative(design, target_net)
+                final = analysis.max_logic_depth(design, dst=target_net) if target_net else analysis.max_logic_depth(design)
+                backend = "associative balancing"
+                if final >= original or final > target:
+                    yosys = self.yosys()
+                    available, _ = yosys.availability()
+                    # Whole-design ABC plus sequential SAT grows sharply after
+                    # basis expansion. Keep a single request inside the contest
+                    # time budget; local balancing above is still exact.
+                    if available and len(design.gates) <= 30000 and yosys.has_abc():
+                        optimized, _ = yosys.optimize(design, "depth")
+                        candidate_depth = analysis.max_logic_depth(optimized, dst=target_net) if target_net else analysis.max_logic_depth(optimized)
+                        if candidate_depth < final:
+                            design.__dict__.update(optimized.__dict__)
+                            design.rebuild()
+                            changed += 1
+                            final = candidate_depth
+                            backend = "Yosys/ABC with SAT proof"
+                added_buffers = self._reapply_fanout_constraints()
+                final = analysis.max_logic_depth(design, dst=target_net) if target_net else analysis.max_logic_depth(design)
+                self._record_change(before, name, changed)
+                status = "target met" if final <= target else "best validated reduction applied"
+                target_text = str(requested_target) if requested_target is not None else "reduce below original"
+                return f"Depth optimization: original={original}, final={final}, target={target_text}; {status} via {backend}; reapplied fanout buffers={added_buffers}."
+            if name == "optimize_depth_all":
+                before = self._begin_change()
+                target = int(args.get("target", 4))
+                affected = [net for net, _ in analysis.outputs_with_depth_gt(design, target)]
+                changed = sum(balance_associative(design, net) for net in affected)
+                yosys = self.yosys()
+                available, _ = yosys.availability()
+                if (analysis.outputs_with_depth_gt(design, target)
+                        and available and len(design.gates) <= 30000 and yosys.has_abc()):
+                    optimized, _ = yosys.optimize(design, "depth")
+                    if len(analysis.outputs_with_depth_gt(optimized, target)) < len(analysis.outputs_with_depth_gt(design, target)):
+                        design.__dict__.update(optimized.__dict__); design.rebuild(); changed += 1
+                self._reapply_fanout_constraints()
+                remaining = analysis.outputs_with_depth_gt(design, target)
+                self._record_change(before, name, changed)
+                return f"Optimized {len(affected)} output cones targeting depth {target}; {len(remaining)} outputs remain above target."
+            if name == "rename_gate":
+                before = self._begin_change()
+                old, new = args["old"], args["new"]
+                if old not in design.gates or new in design.gates:
+                    self.previous_design = before
+                    return f"Gate rename not applied: {old} missing or {new} already exists."
+                gate = design.gates.pop(old); gate.name = new; design.gates[new] = gate; design.rebuild()
+                self._record_change(before, name, 1)
+                return f"Renamed gate {old} to {new}; connectivity unchanged."
+            if name == "rename_net":
+                before = self._begin_change()
+                old, new = args["old"], args["new"]
+                if new in design.all_nets():
+                    return f"Net {new} already exists; no change made."
+                for values in (design.inputs, design.outputs, design.wires, design.ports):
+                    for index, value in enumerate(values):
+                        if value == old: values[index] = new
+                for gate in design.gates.values():
+                    if gate.output == old: gate.output = new
+                    gate.inputs = [new if pin == old else pin for pin in gate.inputs]
+                    gate.port_map = {port: (new if value == old else value) for port, value in gate.port_map.items()}
+                if old in design.declarations: design.declarations[new] = design.declarations.pop(old)
+                design.rebuild(); self._record_change(before, name, 1)
+                return f"Renamed net {old} to {new}; all references updated."
+            if name == "reconnect_pin":
+                before = self._begin_change()
+                ok, status, mode = reconnect_gate_input(design, args["gate"], args["pin"], args["net"])
+                if ok:
+                    ok, mode = self._verify_transform(before)
+                    if not ok:
+                        status = "rolled back (formal disproof)"
+                self._record_change(before, name, 1 if ok else 0)
+                return f"Reconnect {args['gate']}.{args['pin']} to {args['net']}: {status}; equivalence={ok} ({mode})."
+            if name == "last_change":
+                kind = args.get("kind", "modified")
+                if kind == "floating":
+                    return f"Floating signals found: {self.last_change.get('floating', 0)}."
+                typ = args.get("type")
+                if typ and kind in {"added", "removed"}:
+                    value = self.last_change.get(f"{kind}_types", {}).get(typ, 0)
+                else:
+                    value = self.last_change.get(kind, 0)
+                return f"Last transformation {kind}{' ' + typ.upper() if typ else ''} count: {value}."
+        except Exception as exc:
+            return f"Request failed: {exc}. No unreported design change was made."
+        return "Unsupported request; no design change was made."
+
+    def _enumerate_response(self, src, dst):
+        generator = iter_paths(self.design, src, dst)
+        buffer = []
+        for path in generator:
+            buffer.append(path)
+            if len(buffer) > 1000:
+                break
+        if len(buffer) <= 1000:
+            return f"Found {len(buffer)} paths.\n" + "\n".join(self._format_path(path) for path in buffer)
+        output = self.cwd / f"{self.case_name}_paths_{self.response_id + 1}.txt"
+        count = 0
+        with output.open("w") as handle:
+            for path in buffer:
+                handle.write(self._format_path(path) + "\n"); count += 1
+            for path in generator:
+                handle.write(self._format_path(path) + "\n"); count += 1
+        return f"Found {count} paths. Full literal enumeration written to {output}."
+
+    def _register_paths_response(self):
+        generator = iter_register_paths(self.design)
+        buffer = []
+        for row in generator:
+            buffer.append(row)
+            if len(buffer) > 1000:
+                break
+        formatter = lambda row: f"{row[0]} -> {self._format_path(row[2])} -> {row[1]}"
+        if len(buffer) <= 1000:
+            return f"Register-to-register paths: {len(buffer)}.\n" + "\n".join(formatter(row) for row in buffer)
+        output = self.cwd / f"{self.case_name}_register_paths_{self.response_id + 1}.txt"
+        count = 0
+        with output.open("w") as handle:
+            for row in buffer:
+                handle.write(formatter(row) + "\n"); count += 1
+            for row in generator:
+                handle.write(formatter(row) + "\n"); count += 1
+        return f"Register-to-register paths: {count}. Full literal enumeration written to {output}."

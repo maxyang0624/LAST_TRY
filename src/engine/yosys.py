@@ -1,0 +1,402 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+from parser.verilog_writer import write_verilog
+from parser.netlist_model import Gate, Netlist, CONST0, CONST1
+
+
+class YosysError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class YosysResult:
+    ok: bool
+    output: str
+    returncode: int
+    script: str
+
+
+DFF_MODEL = r"""
+module dff(RN, SN, CK, D, Q);
+  input RN, SN, CK, D;
+  output reg Q;
+  always @(posedge CK or negedge RN or negedge SN) begin
+    if (!RN) Q <= 1'b0;
+    else if (!SN) Q <= 1'b1;
+    else Q <= D;
+  end
+endmodule
+"""
+
+DFF_BLACKBOX = r"""
+(* blackbox *) module dff(RN, SN, CK, D, Q);
+  input RN, SN, CK, D;
+  output Q;
+endmodule
+"""
+
+
+def _safe_script_path(path: Path):
+    text = str(path.resolve())
+    if any(ch in text for ch in "\"\\;\n\r\0"):
+        raise YosysError(f"Unsafe Yosys path: {path}")
+    return '"' + text + '"'
+
+
+class YosysEngine:
+    """Single-threaded Yosys/ABC/formal adapter with generated scripts only."""
+
+    def __init__(self, config, workdir: Path):
+        self.config = config
+        self.workdir = Path(workdir).resolve()
+
+    @property
+    def binary(self):
+        configured = os.path.expandvars(os.path.expanduser(str(self.config.yosys_binary)))
+        path = Path(configured)
+        candidates = []
+        if path.is_absolute():
+            candidates.append(path)
+        elif path.parent != Path("."):
+            candidates.extend([self.config.source_dir / path, Path(__file__).resolve().parents[2] / path])
+        else:
+            found = shutil.which(configured)
+            if found:
+                candidates.append(Path(found))
+        return next((str(p.resolve()) for p in candidates if p.is_file() and os.access(p, os.X_OK)), None)
+
+    def availability(self):
+        if not self.config.yosys_enabled:
+            return False, "Yosys is disabled in config"
+        if not self.binary:
+            return False, f"Yosys executable not found: {self.config.yosys_binary}"
+        return True, self.binary
+
+    def run_script(self, script: str, cwd: Path | None = None):
+        available, reason = self.availability()
+        if not available:
+            raise YosysError(reason)
+        directory = Path(cwd or self.workdir)
+        directory.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="cada_yosys_", dir=directory) as temp:
+            script_path = Path(temp) / "run.ys"
+            script_path.write_text(script)
+            try:
+                proc = subprocess.run(
+                    [self.binary, "-Q", "-T", "-s", str(script_path)],
+                    cwd=directory,
+                    text=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    timeout=self.config.yosys_timeout,
+                    check=False,
+                    env={**os.environ, "OMP_NUM_THREADS": "1"},
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise YosysError(f"Yosys timed out after {self.config.yosys_timeout}s") from exc
+            return YosysResult(proc.returncode == 0, proc.stdout.strip(), proc.returncode, script)
+
+    def _write_design(self, design, path: Path):
+        text = write_verilog(design)
+        if any(g.type == "dff" for g in design.gates.values()):
+            text += "\n" + DFF_MODEL
+        path.write_text(text)
+
+    def _write_blackbox_design(self, design, path: Path):
+        text = write_verilog(design)
+        if any(g.type == "dff" for g in design.gates.values()):
+            text += "\n" + DFF_BLACKBOX
+        path.write_text(text)
+
+    def techmap_path(self):
+        candidates = [
+            Path(__file__).resolve().parents[2] / "tools/yosys/share/techmap.v",
+        ]
+        return next((path.resolve() for path in candidates if path.is_file()), None)
+
+    def check(self, design):
+        with tempfile.TemporaryDirectory(prefix="cada_check_", dir=self.workdir) as temp:
+            source = Path(temp) / "design.v"
+            self._write_design(design, source)
+            script = "\n".join([
+                f"read_verilog {_safe_script_path(source)}",
+                f"hierarchy -check -top {design.module}",
+                "proc",
+                "check -assert",
+                "stat",
+            ]) + "\n"
+            return self.run_script(script, self.workdir)
+
+    def equivalent(self, before, after):
+        if before.module != after.module:
+            return YosysResult(False, "Top module names differ", 1, "")
+        # Purely combinational designs (no DFF) get a combinational SAT: the
+        # sequential flow (clk2fflogic + bounded seq SAT) is needless and times out
+        # on large netlists (e.g. a 16k-gate, 261-input design never finishes), so a
+        # real equivalence-preserving optimization would be wrongly rejected. The
+        # combinational miter check is both sound/complete here and fast.
+        combinational = not self._has_dff(before) and not self._has_dff(after)
+        # Fast tier: ABC combinational equivalence checking. ABC's `cec` is sound,
+        # complete, and orders of magnitude faster than Yosys `sat` on large miters
+        # (a 16k-gate / 261-input check that times out under sat finishes in <1s),
+        # returning a counterexample input pattern on mismatch. Fall through to the
+        # SAT flow only if cec is unavailable or inconclusive.
+        if combinational:
+            cec = self._combinational_cec(before, after)
+            if cec is not None:
+                return cec
+        prep = "proc; flatten; opt_clean" if combinational else "proc; flatten; async2sync; clk2fflogic; opt_clean"
+        sat_cmd = ("sat -prove-asserts -verify -timeout 120" if combinational
+                   else "sat -seq 2 -set-init-zero -prove-asserts -verify -timeout 120")
+        with tempfile.TemporaryDirectory(prefix="cada_equiv_", dir=self.workdir) as temp:
+            temp = Path(temp)
+            gold = temp / "gold.v"
+            gate = temp / "gate.v"
+            self._write_design(before, gold)
+            self._write_design(after, gate)
+            top = before.module
+            script = "\n".join([
+                f"read_verilog {_safe_script_path(gold)}",
+                f"hierarchy -check -top {top}",
+                prep,
+                f"rename {top} gold",
+                "design -stash gold_design",
+                "design -reset",
+                f"read_verilog {_safe_script_path(gate)}",
+                f"hierarchy -check -top {top}",
+                prep,
+                f"rename {top} gate",
+                "design -stash gate_design",
+                "design -reset",
+                "design -copy-from gold_design -as gold gold",
+                "design -copy-from gate_design -as gate gate",
+                "miter -equiv -flatten -make_assert gold gate equiv",
+                "hierarchy -top equiv",
+                prep.replace("proc; flatten; ", ""),
+                sat_cmd,
+            ]) + "\n"
+            return self.run_script(script, self.workdir)
+
+    @staticmethod
+    def _has_dff(design):
+        return any(g.type == "dff" for g in design.gates.values())
+
+    @property
+    def abc_binary(self):
+        if not self.binary:
+            return None
+        candidate = Path(self.binary).parent / "yosys-abc"
+        return str(candidate) if candidate.is_file() and os.access(candidate, os.X_OK) else None
+
+    def _write_aiger(self, design, aig_path, work):
+        source = work / (aig_path.stem + ".v")
+        self._write_design(design, source)
+        script = "\n".join([
+            f"read_verilog {_safe_script_path(source)}",
+            f"hierarchy -check -top {design.module}",
+            "proc; flatten; aigmap",
+            f"write_aiger {_safe_script_path(aig_path)}",
+        ]) + "\n"
+        result = self.run_script(script, work)
+        if not result.ok or not aig_path.exists():
+            raise YosysError("AIG export for cec failed")
+
+    def _combinational_cec(self, before, after):
+        """Combinational equivalence via ABC `cec`. Returns a YosysResult, or None
+        if ABC is unavailable / the result is inconclusive (caller falls back to SAT).
+        Both designs share the same module interface, so the AIG port order matches."""
+        abc = self.abc_binary
+        if abc is None:
+            return None
+        try:
+            with tempfile.TemporaryDirectory(prefix="cada_cec_", dir=self.workdir) as temp:
+                temp = Path(temp)
+                self._write_aiger(before, temp / "gold.aig", temp)
+                self._write_aiger(after, temp / "gate.aig", temp)
+                proc = subprocess.run(
+                    [abc, "-c", "cec gold.aig gate.aig"],
+                    cwd=temp, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    timeout=self.config.yosys_timeout, check=False,
+                    env={**os.environ, "OMP_NUM_THREADS": "1"},
+                )
+        except (YosysError, subprocess.TimeoutExpired, OSError):
+            return None
+        out = proc.stdout or ""
+        if "are equivalent" in out and "NOT equivalent" not in out:
+            return YosysResult(True, out.strip(), 0, "abc cec")
+        if "NOT equivalent" in out or "Input pattern" in out:
+            return YosysResult(False, out.strip(), 1, "abc cec")
+        return None
+
+    def has_abc(self):
+        result = self.run_script("help abc\n")
+        return result.ok and "No such command" not in result.output
+
+    def optimize(self, design, objective="area", opt_block=None, prove=True):
+        techmap = self.techmap_path()
+        if techmap is None:
+            raise YosysError("techmap.v not found for portable ABC mapping")
+        if not self.has_abc():
+            raise YosysError("Yosys was built without ABC support")
+        with tempfile.TemporaryDirectory(prefix="cada_abc_", dir=self.workdir) as temp:
+            temp = Path(temp)
+            source, output = temp / "design.v", temp / "optimized.json"
+            self._write_blackbox_design(design, source)
+            block = opt_block or ("opt; abc -g gates -D 1" if objective == "depth" else "opt; abc -g gates")
+            script = "\n".join([
+                f"read_verilog {_safe_script_path(source)}",
+                f"hierarchy -check -top {design.module}",
+                "proc; flatten",
+                f"techmap -map {_safe_script_path(techmap)}",
+                block,
+                "clean",
+                f"write_json {_safe_script_path(output)}",
+            ]) + "\n"
+            result = self.run_script(script, self.workdir)
+            if not result.ok or not output.exists():
+                raise YosysError(result.output[-4000:] or "ABC optimization failed")
+            optimized = netlist_from_yosys_json(json.loads(output.read_text()), design)
+            if prove:
+                proof = self.equivalent(design, optimized)
+                if not proof.ok:
+                    raise YosysError("ABC result failed Yosys SAT equivalence")
+            return optimized, result
+
+    # Whole-Yosys optimization blocks tried by optimize_best(), light to aggressive.
+    # freduce does SAT-based functional reduction (merges equivalent nodes); iterating
+    # opt+abc drives toward a fixpoint. All map to generic gates. Robust (no fragile
+    # ABC -script overrides); a block the backend rejects is skipped at runtime.
+    AREA_RECIPES = [
+        "opt; abc -g gates",
+        "opt; abc -g gates; opt; abc -g gates",
+        "opt; freduce; opt; abc -g gates",
+        "opt -full; freduce; opt; abc -g gates; opt; abc -g gates",
+    ]
+    DEPTH_RECIPES = [
+        "opt; abc -g gates -D 1",
+        "opt; abc -g gates -D 1; opt; abc -g gates -D 1",
+        "opt; freduce; abc -g gates -D 1",
+    ]
+
+    def optimize_best(self, design, objective="area", cost=None, recipes=None):
+        """Try several recipes and return the lowest-cost result that is SAT-proven
+        equivalent. Candidates are generated WITHOUT per-recipe proofs (fast), ranked
+        by cost, then proven cheapest-first so only the winner pays for a SAT check.
+        Default cost for area is gate count; callers pass a cost callable for depth or
+        combined objectives. A recipe the backend rejects is skipped."""
+        if cost is None:
+            cost = lambda nl: len(nl.gates)
+        if recipes is None:
+            full = self.AREA_RECIPES if objective == "area" else self.DEPTH_RECIPES
+            # The freduce (SAT-sweep) recipes are powerful but slow on large designs;
+            # restrict to the fast iterated-abc recipes once the design is big.
+            recipes = full[:2] if len(design.gates) > 8000 else full
+        candidates = []
+        for cmd in recipes:
+            try:
+                candidate, result = self.optimize(design, objective, opt_block=cmd, prove=False)
+            except YosysError:
+                continue
+            candidates.append((cost(candidate), candidate, result))
+        candidates.sort(key=lambda item: item[0])
+        for _value, candidate, result in candidates:
+            try:
+                if self.equivalent(design, candidate).ok:
+                    return candidate, result
+            except YosysError:
+                continue
+        raise YosysError("no equivalent optimization recipe succeeded")
+
+
+def netlist_from_yosys_json(data, original: Netlist):
+    module = data["modules"].get(original.module)
+    if module is None:
+        raise YosysError(f"Optimized JSON lacks top module {original.module}")
+    bit_names = {"0": CONST0, "1": CONST1, "x": "1'bx", "z": "1'bz"}
+
+    def bind(bit, name, force=False):
+        key = str(bit)
+        if force or key not in bit_names:
+            bit_names[key] = name
+
+    for base, port in module.get("ports", {}).items():
+        decl = original.declarations.get(base)
+        bits = port.get("bits", [])
+        if len(bits) == 1:
+            bind(bits[0], base, True)
+        else:
+            low = min(decl[1]) if decl and decl[1] else 0
+            for index, bit in enumerate(bits):
+                bind(bit, f"{base}[{low + index}]", True)
+    for name, info in module.get("netnames", {}).items():
+        if info.get("hide_name"):
+            continue
+        bits = info.get("bits", [])
+        if len(bits) == 1:
+            bind(bits[0], name)
+        else:
+            decl = original.declarations.get(name)
+            low = min(decl[1]) if decl and decl[1] else 0
+            for index, bit in enumerate(bits):
+                bind(bit, f"{name}[{low + index}]")
+
+    def net(bit):
+        key = str(bit)
+        if key not in bit_names:
+            bit_names[key] = f"_abc_n_{key}"
+        return bit_names[key]
+
+    result = Netlist(original.module)
+    result.ports = list(original.ports)
+    result.inputs = list(original.inputs)
+    result.outputs = list(original.outputs)
+    result.declarations = dict(original.declarations)
+    result.wires = [name for name in bit_names.values() if name not in result.inputs and name not in result.outputs and not name.startswith("1'b")]
+    simple = {
+        "$_AND_": "and", "$_NAND_": "nand", "$_OR_": "or", "$_NOR_": "nor",
+        "$_XOR_": "xor", "$_XNOR_": "xnor", "$_NOT_": "not", "$_BUF_": "buf",
+    }
+    serial = 0
+
+    def fresh(prefix="_abc_g_"):
+        nonlocal serial
+        serial += 1
+        return f"{prefix}{serial}"
+
+    for json_name, cell in module.get("cells", {}).items():
+        typ = cell["type"]
+        conn = cell.get("connections", {})
+        name = json_name if not cell.get("hide_name") and json_name.isidentifier() else fresh()
+        if typ in simple:
+            output = net(conn["Y"][0])
+            inputs = [net(conn[p][0]) for p in ("A", "B") if p in conn]
+            result.gates[name] = Gate(simple[typ], name, output, inputs)
+        elif typ in {"$_ANDNOT_", "$_ORNOT_"}:
+            inverted = net(conn["B"][0]); temp = f"_abc_n_inv_{serial + 1}"
+            inv_name = fresh("_abc_not_")
+            result.gates[inv_name] = Gate("not", inv_name, temp, [inverted])
+            name = fresh()
+            gate_type = "and" if typ == "$_ANDNOT_" else "or"
+            result.gates[name] = Gate(gate_type, name, net(conn["Y"][0]), [net(conn["A"][0]), temp])
+        elif typ == "dff":
+            port_map = {port: net(bits[0]) for port, bits in conn.items() if bits}
+            dff_name = json_name if json_name.isidentifier() else fresh("_abc_dff_")
+            result.gates[dff_name] = Gate(
+                "dff", dff_name, port_map.get("Q"),
+                [port_map[p] for p in ("D", "CK", "RN", "SN") if p in port_map],
+                port_map, True,
+            )
+        else:
+            raise YosysError(f"Unsupported optimized cell type: {typ}")
+    used = {g.output for g in result.gates.values() if g.output} | {pin for g in result.gates.values() for pin in g.inputs}
+    result.wires = sorted((set(result.wires) | {name for name in used if name not in result.inputs and name not in result.outputs and not name.startswith("1'b")}))
+    result.rebuild()
+    return result

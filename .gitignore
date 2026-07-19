@@ -1,0 +1,29 @@
+__pycache__/
+*.py[cod]
+*.log
+*_out.v
+*_paths_*.txt
+.pytest_cache/
+.mypy_cache/
+.DS_Store
+config.yaml
+*_response_*.txt
+cada_equiv_*/
+cada_yosys_*/
+cada_abc_*/
+.claude/
+
+# 3rd-party framework binaries -- install separately (see README section 2)
+tools/yosys/bin/yosys
+tools/yosys/bin/yosys-abc
+
+# build artifacts / core dumps (submission rule)
+*.o
+*.a
+*.so
+*.out
+core
+
+# submission artifact (built by hand; contains bundled binaries)
+*.tar.gz
+cada1056_alpha.tar.gz

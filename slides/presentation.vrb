@@ -1,0 +1,21 @@
+\frametitle{Demo: One Session}\framesubtitle {\scriptsize \code {>} request \;|\; \code {LLM ->} the validated, typed tool the model selects \;|\; indented = the engine's answer.}
+  \vspace{1mm}
+
+  \scriptsize
+  \begin{semiverbatim}
+> Count all gates, broken down by type.
+  LLM -> gate_counts()
+    Total gates: 93. AND=17 OR=17 NOT=16 NOR=24 XOR=4 XNOR=7 BUF=8 DFF=0
+
+> Does a path n0[0] -> n9 exist that avoids node n14?
+  LLM -> path_avoid(src="n0[0]", dst="n9", avoid="n14")
+    Path exists.
+
+> Verify done is asserted only when req=1 and busy=0.
+  LLM -> property_check(output="done", condition="req=1,busy=0")
+    Property VIOLATED. Counterexample: req=1, busy=1.
+
+> Optimize the cone of n14 so depth <= 4 and minimize gates.
+  LLM -> optimize_constrained(cone_of="n14", target=4)
+    depth 7 -> 4 (target met); equivalence proven via abc cec
+  \end{semiverbatim}

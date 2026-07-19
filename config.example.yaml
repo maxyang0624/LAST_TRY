@@ -1,0 +1,33 @@
+# Copy this file to config.yaml and fill in your API key.
+# config.yaml is gitignored so keys are never committed.
+#
+# `provider` selects which LLM drives the agent front-end. The contest grades
+# each LLM as a separate case, so both providers are supported:
+#   provider: "anthropic"  -> Claude 4.5 Haiku   (anthropic.api_key / anthropic.model)
+#   provider: "openai"     -> GPT-4o mini        (openai.api_key / openai.model)
+# The model field is honored as-is; if omitted, a sane default is used
+# (claude-haiku-4-5-20251001 / gpt-4o-mini).
+
+provider: "anthropic"
+
+# router_mode selects the planner. Default is llm_first: the LLM is the primary
+# planner and the deterministic regex router is the offline fallback (used when no
+# LLM is configured/reachable or the LLM declines). Other modes: rules_first, llm_only.
+router_mode: "llm_first"
+
+anthropic:
+  api_key: "YOUR_ANTHROPIC_API_KEY"
+  model: "claude-haiku-4-5"
+
+openai:
+  api_key: "YOUR_OPENAI_API_KEY"
+  model: "gpt-4o-mini"
+
+generation:
+  temperature: 0
+  max_output_tokens: 1024
+
+yosys:
+  enabled: true
+  binary: "yosys"   # resolved from PATH (install Yosys -- see README section 2); set an absolute path if needed
+  timeout: 180

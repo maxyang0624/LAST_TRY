@@ -1,0 +1,2 @@
+# Offline-safe: the alpha implementation uses only the Python 3.11 standard library.
+
