@@ -146,7 +146,6 @@ Everything in [`src/`](src/) (parser, netlist model, graph/analysis/transform/ve
                                   │
                                   ▼
                   format_response → stdout + <case>.log
-                  plan audit      → <case>.plan.log
 ```
 
 ### 5.2 Routing (LLM-first, regex fallback)
@@ -163,10 +162,9 @@ function handle(text):
 The model's choice always passes through `validate_tool_call` (the schema trust boundary),
 then a routing-level retry recovers a rare malformed reply. A second semantic boundary
 compares the validated LLM operation and meaningful arguments with the deterministic
-interpretation. A mismatch is recorded and cannot reach the EDA backend; `llm_first`
-executes the deterministic reference instead. The separate `<case>.plan.log` records the
-prompt, LLM proposal, reference, verdict, selected plan, and response ID without changing
-the contest-required stdout protocol.
+interpretation. A mismatch cannot reach the EDA backend; `llm_first` executes the
+deterministic reference instead. This verification remains internal: the only emitted
+session log is the contest-required `<case>.log`.
 
 ### 5.3 Combinational logic depth — topological levelization
 

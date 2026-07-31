@@ -33,7 +33,6 @@ from parser.verilog_parser import parse_file
 from parser.verilog_writer import write_file
 from utils.io import resolve_path
 from utils.logging import append_log
-import json
 
 
 @dataclass
@@ -41,7 +40,6 @@ class SessionState:
     config: object
     case_name: str | None = None
     log_path: Path | None = None
-    plan_log_path: Path | None = None
     response_id: int = 0
     design: object | None = None
     original_design: object | None = None
@@ -69,20 +67,17 @@ class SessionState:
         self.cwd = Path.cwd()
         self.log_path = self.cwd / f"{self.case_name}.log"
         self.log_path.write_text("")
-        self.plan_log_path = self.cwd / f"{self.case_name}.plan.log"
-        self.plan_log_path.write_text("")
 
     def format_response(self, body: str):
         self.response_id += 1
         return f"#RESPONSE {self.response_id}\n{body.rstrip()}\n#END {self.response_id}\n"
 
     def handle(self, text: str):
-        intent, audit = self._select_plan(text)
+        intent, _audit = self._select_plan(text)
         if not intent:
             intent = {"intent": "unsupported", "args": {}}
         body = self.execute(intent, text)
         response = self.format_response(body)
-        self._write_plan_audit(self.response_id, text, audit, intent)
         if self.log_path:
             append_log(self.log_path, response)
         return response
@@ -149,21 +144,6 @@ class SessionState:
         audit["semantic_verdict"] = "unavailable"
         audit["selection_reason"] = "no validated plan"
         return None, audit
-
-    def _write_plan_audit(self, response_id: int, text: str, audit: dict, selected: dict):
-        """Write a machine-readable plan record without changing contest stdout."""
-        if not self.plan_log_path:
-            return
-        record = {
-            "response_id": response_id,
-            "prompt": text.strip(),
-            **audit,
-            "selected_plan": selected,
-        }
-        with self.plan_log_path.open("a") as handle:
-            handle.write(f"#PLAN {response_id}\n")
-            handle.write(json.dumps(record, sort_keys=True, ensure_ascii=False) + "\n")
-            handle.write(f"#END_PLAN {response_id}\n")
 
     def _llm_context(self):
         """Short-term session memory handed to the LLM planner.

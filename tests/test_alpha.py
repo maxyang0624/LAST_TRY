@@ -135,10 +135,7 @@ class AlphaTests(unittest.TestCase):
             self.assertIn("#RESPONSE 1\n", cp.stdout)
             self.assertIn("#END 5\n", cp.stdout)
             self.assertEqual(cp.stdout, (td / "case1.log").read_text())
-            plan_log = (td / "case1.plan.log").read_text()
-            self.assertIn("#PLAN 1\n", plan_log)
-            self.assertIn("#END_PLAN 5\n", plan_log)
-            self.assertIn('"selected_plan"', plan_log)
+            self.assertFalse((td / "case1.plan.log").exists())
 
     def test_semantic_plan_comparison(self):
         self.assertEqual(compare_plans(
