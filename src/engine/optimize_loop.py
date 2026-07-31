@@ -27,10 +27,10 @@ def _sim_equiv(before, after):
 
 
 def optimize_constrained(design, yosys=None, cone_of=None, target_depth=None,
-                         minimize_gates=True, verify=None, max_gates_for_abc=30000):
+                         minimize_gates=True, verify=None, max_gates_for_abc=8000):
     """Drive `design` toward depth(cone_of or whole) <= target_depth with minimal
     gates, preserving equivalence. `verify(before, after) -> bool` gates every step
-    (defaults to bit-parallel simulation; the session adds a final SAT proof).
+    (defaults to bit-parallel simulation; the session adds a final CEC proof).
     Returns a report dict; `design` is mutated in place."""
     verify = verify or _sim_equiv
 

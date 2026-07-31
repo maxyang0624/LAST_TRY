@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -23,6 +24,7 @@ from engine.yosys import YosysEngine
 from agent.llm_client import TOOL_SPECS, _openai_tools, route_with_llm
 from agent.plan_validator import validate_tool_call
 from agent.router import route
+from agent.semantic_plan import compare_plans
 from config import Config
 from parser.verilog_parser import parse_verilog
 from parser.verilog_writer import write_verilog
@@ -51,6 +53,13 @@ class AlphaTests(unittest.TestCase):
                 if line.strip() and route(line)["intent"] == "unsupported":
                     unsupported.append(f"{prompt.parent.name}:{line_number}: {line}")
         self.assertEqual(unsupported, [], "\n".join(unsupported))
+
+    def test_dangling_transformation_synonyms_route_to_removal(self):
+        for prompt in (
+            "Eliminate unused logic gates from the netlist. Ensure functional equivalence is preserved.",
+            "Sweep out dangling gates. Make sure nothing changes functionally.",
+        ):
+            self.assertEqual(route(prompt)["intent"], "remove_dangling")
 
     def test_parser_scalar_bus_constants_named_dff(self):
         nl = parse_verilog(SIMPLE)
@@ -126,6 +135,51 @@ class AlphaTests(unittest.TestCase):
             self.assertIn("#RESPONSE 1\n", cp.stdout)
             self.assertIn("#END 5\n", cp.stdout)
             self.assertEqual(cp.stdout, (td / "case1.log").read_text())
+            plan_log = (td / "case1.plan.log").read_text()
+            self.assertIn("#PLAN 1\n", plan_log)
+            self.assertIn("#END_PLAN 5\n", plan_log)
+            self.assertIn('"selected_plan"', plan_log)
+
+    def test_semantic_plan_comparison(self):
+        self.assertEqual(compare_plans(
+            {"intent": "enumerate_paths", "args": {"src": "n1", "dst": "n2"}},
+            {"intent": "enumerate_paths", "args": {"src": "n1", "dst": "n2"},
+             "planner": "llm-validated"},
+        )[0], True)
+        self.assertEqual(compare_plans(
+            {"intent": "load_design", "args": {"path": "test16.v"}},
+            {"intent": "load_design", "args": {"path": "testcase/test16/test16.v"}},
+        )[0], True)
+        self.assertEqual(compare_plans(
+            {"intent": "remove_dangling", "args": {}},
+            {"intent": "find_gates", "args": {}},
+        )[0], False)
+
+    def test_llm_semantic_mismatch_falls_back_to_reference(self):
+        from session import SessionState
+        session = SessionState(Config({"router_mode": "llm_first"}))
+        wrong = {"intent": "type_count", "args": {"type": "and"},
+                 "planner": "llm-validated"}
+        with patch("session.route_with_llm", return_value=wrong):
+            selected, audit = session._select_plan(
+                "Please count all the gates in this design and report the total count "
+                "broken down by gate type (AND, OR, NOT, NAND, NOR, XOR, XNOR, BUF, DFF)."
+            )
+        self.assertEqual(selected["intent"], "gate_counts")
+        self.assertEqual(audit["semantic_verdict"], "mismatch-fallback")
+        self.assertIn("intent mismatch", audit["semantic_detail"])
+
+    def test_llm_matching_plan_is_selected_and_audited(self):
+        from session import SessionState
+        session = SessionState(Config({"router_mode": "llm_first"}))
+        proposed = {"intent": "max_depth", "args": {"src": "n1", "dst": "n2"},
+                    "planner": "llm-validated"}
+        with patch("session.route_with_llm", return_value=proposed):
+            selected, audit = session._select_plan(
+                "Compute the maximum logic depth from input n1 to output n2."
+            )
+        self.assertEqual(selected, proposed)
+        self.assertEqual(audit["semantic_verdict"], "match")
 
     def test_llm_tool_plan_validation(self):
         valid = validate_tool_call(
@@ -180,7 +234,10 @@ class AlphaTests(unittest.TestCase):
             engine = YosysEngine(cfg, Path(td))
             available, binary = engine.availability()
             self.assertTrue(available, binary)
-            self.assertEqual(Path(binary), (ROOT / "tools/yosys/bin/yosys").resolve())
+            # A source checkout may omit the relocatable bundle kept in the
+            # submission archive; in that case the configured basename falls
+            # back to a usable system Yosys.
+            self.assertEqual(Path(binary).name, "yosys")
             nl = parse_verilog("module top(a,y); input a; output y; buf g(y,a); endmodule")
             result = engine.check(nl)
             self.assertTrue(result.ok, result.output)
@@ -212,6 +269,36 @@ class AlphaTests(unittest.TestCase):
             bad = parse_verilog("module top(x,y,z); input x,y; output z; or g(z,x,y); endmodule")
             self.assertTrue(engine.equivalent(good, good.clone()).ok)
             self.assertFalse(engine.equivalent(good, bad).ok)
+
+    def test_cec_exact_internal_properties_and_transition_relation(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as td:
+            cfg = Config({"yosys": {"binary": "tools/yosys/bin/yosys", "timeout": "30"}}, ROOT)
+            engine = YosysEngine(cfg, Path(td))
+            comb = parse_verilog(
+                "module top(a,b,y); input a,b; output y; wire x,z; "
+                "and g1(x,a,b); and g2(z,b,a); buf g3(y,x); endmodule"
+            )
+            self.assertTrue(engine.prove_signals_equivalent(comb, "x", "z").ok)
+            self.assertFalse(engine.prove_signals_equivalent(comb, "x", "a").ok)
+            self.assertTrue(engine.prove_symmetry(comb, "y", "a", "b").ok)
+            nand_without_nand_gate = parse_verilog(
+                "module top(a,b,y); input a,b; output y; wire na,nb; "
+                "not g1(na,a); not g2(nb,b); or g3(y,na,nb); endmodule"
+            )
+            self.assertTrue(
+                engine.prove_nand_equivalent(nand_without_nand_gate, "a", "b", "y").ok
+            )
+
+            seq = parse_verilog(
+                "module top(a,ck,rn,sn,y); input a,ck,rn,sn; output y; wire q,d; "
+                "dff ff(.RN(rn),.SN(sn),.CK(ck),.D(d),.Q(q)); "
+                "not g1(d,q); xor g2(y,q,a); endmodule"
+            )
+            self.assertTrue(engine.equivalent(seq, seq.clone()).ok)
+            bad = seq.clone()
+            bad.gates["g2"].type = "xnor"
+            bad.rebuild()
+            self.assertFalse(engine.equivalent(seq, bad).ok)
 
     def test_model_respects_config_with_fallback(self):
         # The evaluation harness supplies the config; honor its model field.
@@ -269,6 +356,25 @@ class AlphaTests(unittest.TestCase):
         self.assertIn("remove_dangling", context)
         self.assertIn("last_change", context)
 
+    def test_gate_count_optimization_preserves_prior_fanout_constraint(self):
+        from session import SessionState
+        session = SessionState(Config({"yosys": {"enabled": "false"}}))
+        session.design = parse_verilog(
+            "module top(a,b,y0,y1,y2,y3,y4); input a,b; "
+            "output y0,y1,y2,y3,y4; "
+            "and g0(y0,a,b); or g1(y1,a,b); xor g2(y2,a,b); "
+            "nand g3(y3,a,b); nor g4(y4,a,b); endmodule"
+        )
+        session.execute(
+            {"intent": "buffer_high_fanout", "args": {"max": 2}}, ""
+        )
+        session.execute({"intent": "optimize", "args": {}}, "")
+        self.assertLessEqual(
+            max((len(session.design.load_pins(net))
+                 for net in session.design.fanouts), default=0),
+            2,
+        )
+
     def test_answer_validation_oracle_smoke(self):
         # Run the independent-oracle answer validator on two fast analysis cases;
         # every checkable answer must agree with the from-scratch oracle.
@@ -288,6 +394,19 @@ class AlphaTests(unittest.TestCase):
         nl = parse_verilog(text)
         remove_double_not(nl)
         ok, _mode = equivalent_outputs(parse_verilog(text), nl)
+        self.assertTrue(ok)
+
+    def test_double_not_does_not_delete_observed_intermediate_output(self):
+        from engine.transform import remove_double_not
+        text = (
+            "module top(a,mid,y); input a; output mid,y; "
+            "not g1(mid,a); not g2(y,mid); endmodule"
+        )
+        before = parse_verilog(text)
+        after = before.clone()
+        self.assertEqual(remove_double_not(after), 0)
+        self.assertIsNotNone(after.driver("mid"))
+        ok, _mode = equivalent_outputs(before, after)
         self.assertTrue(ok)
 
     def test_optimize_constrained_meets_depth_preserving_equivalence(self):

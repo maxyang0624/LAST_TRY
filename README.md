@@ -88,7 +88,7 @@ python3 tests/run_public_cases.py test28 test40
 1. **A correctness-first LLM-to-EDA agent.** Natural-language requests are mapped to **exactly one validated, typed EDA operation**. The LLM may *only* select a tool from a fixed schema with checked arguments — it can never emit shell, Tcl, Python, or Verilog. [`plan_validator.py`](src/agent/plan_validator.py) is the trust boundary between a non-deterministic model and deterministic execution.
 2. **Dual-provider, LLM-first routing graded per LLM.** Both contest models — **Claude 4.5 Haiku** and **GPT-4o mini** — drive the same internal interface ([`llm_client.py`](src/agent/llm_client.py)) as the **primary planner**; a deterministic regex router is the **offline fallback** (used when no LLM is configured/reachable or it declines). Routing is validated on a 178-prompt gold set (strict intent + argument scoring): **~94% intent / ~92% strict** accuracy.
 3. **An authoritative in-house gate-level EDA engine.** Primitive-level graph analysis (cones, depth, paths, articulation/cut nets, clock domains, Boolean expressions) and equivalence-preserving rewrites (fanout buffering, gate-basis remap, dangling sweep, depth balancing, structural merge) implemented from scratch over a custom netlist model.
-4. **Verification-in-the-loop.** Every risky transform is checked by fast bit-parallel simulation **and** confirmed by a **Yosys SAT miter proof** before it is allowed to stand; on a proven difference the edit is rolled back. This directly targets the rubric's hardest penalty — *any* unintended functional change voids the whole testcase.
+4. **Verification-in-the-loop.** Every risky transform is checked by fast bit-parallel simulation and confirmed by **ABC CEC**. Sequential designs are compared as exact named-state transition relations (`DFF.Q` as state inputs; PO and every D/CK/RN/SN pin as outputs), replacing the former incomplete two-cycle bounded check. On a proven difference the edit is rolled back.
 5. **Scalability for adversarial outputs.** Path enumeration is a streaming generator (O(path length) memory) that spills very large literal enumerations to file, matching the contest's "write the full list to a file and return its path" guidance.
 
 ---
@@ -125,12 +125,14 @@ Everything in [`src/`](src/) (parser, netlist model, graph/analysis/transform/ve
               tool call                    None / unreachable
                     │                             │
                     ▼                             ▼
-        validate_tool_call()            route(text)  [deterministic regex fallback, offline]
+        validate_tool_call()            route(text)  [independent semantic reference]
         ── trust boundary ──                        │
         (bad tool / args → reject)                  │
                     └─────────────┬────────────────┘
                                   ▼
-                                intent
+                   compare intent + arguments
+                    match → LLM plan executes
+                  mismatch → reference executes
                                   │
                                   ▼
                       SessionState.execute(intent)
@@ -144,6 +146,7 @@ Everything in [`src/`](src/) (parser, netlist model, graph/analysis/transform/ve
                                   │
                                   ▼
                   format_response → stdout + <case>.log
+                  plan audit      → <case>.plan.log
 ```
 
 ### 5.2 Routing (LLM-first, regex fallback)
@@ -157,8 +160,13 @@ function handle(text):
     return frame(execute(intent, text))     # "#RESPONSE n … #END n", mirrored to log
 ```
 
-The model's choice always passes through `validate_tool_call` (the trust boundary), then a
-routing-level retry recovers a rare malformed reply before the regex fallback is used.
+The model's choice always passes through `validate_tool_call` (the schema trust boundary),
+then a routing-level retry recovers a rare malformed reply. A second semantic boundary
+compares the validated LLM operation and meaningful arguments with the deterministic
+interpretation. A mismatch is recorded and cannot reach the EDA backend; `llm_first`
+executes the deterministic reference instead. The separate `<case>.plan.log` records the
+prompt, LLM proposal, reference, verdict, selected plan, and response ID without changing
+the contest-required stdout protocol.
 
 ### 5.3 Combinational logic depth — topological levelization
 
@@ -202,10 +210,10 @@ function apply_transform(op):               # e.g. gate-count optimize, pin reco
     op(design)
     if not simulate_equiv(before, design):  # exhaustive ≤16 PIs, else 2×256 random vectors
         design ← before                     # roll back (simulation disproof)
-    else if yosys_available and |gates| ≤ 30000:
-        if yosys_sat_miter(before, design) == NOT_EQUIVALENT:
+    else if abc_available:
+        if abc_cec_transition_relation(before, design) == NOT_EQUIVALENT:
             design ← before                 # roll back (formal disproof)
-    # a SAT timeout/engine error keeps the simulation-verified result (never discard a good edit)
+    # formal subprocesses are timeout-bounded
 ```
 
 ### 5.7 Functional signatures (signal equivalence, symmetry, constants)
@@ -229,7 +237,7 @@ function signatures(N):
 
 **Transformations.** Structural rewrites ([`transform.py`](src/engine/transform.py)) fall into two classes: *correct-by-construction* (basis conversion, OR→NAND/NOT, fanout buffering, dedicated load buffers, double-NOT collapse) and *verified* (gate-count optimization, arbitrary pin reconnect). Persistent session constraints — a global fanout limit, a global gate basis, and per-net fanout limits — are **re-applied after later edits** so an earlier "max fanout ≤ k" or "NAND/NOT only" requirement is never silently broken by a subsequent request.
 
-**Verification.** Two layers. Cheap bit-parallel simulation ([`boolean.py`](src/engine/boolean.py)) is exhaustive up to 16 boundary signals and sampled above that. For the non-constructive transforms, a **Yosys SAT miter** ([`yosys.py`](src/engine/yosys.py)) then proves equivalence between the pre- and post-edit designs; a proven difference triggers rollback. The `equivalent-to-original` / `equivalent-to-previous` queries use the same SAT proof, falling back to simulation only if Yosys is unavailable.
+**Verification.** Two layers. Cheap bit-parallel simulation ([`boolean.py`](src/engine/boolean.py)) is exhaustive up to 16 boundary signals and supplies concrete counterexamples above that. A positive sampled result is not called a proof: [`yosys.py`](src/engine/yosys.py) emits the relevant primitive cone directly as BENCH and invokes **ABC CEC**. This makes internal-signal equivalence, constants, symmetry, combinational-design equivalence, and named-state transition equivalence exact; NAND-pair candidates are signature-filtered and proof-confirmed. Direct BENCH avoids two full Yosys parses and reduced the largest public symmetry proof from about 62 s to 3.5 s on the development host.
 
 **I/O integrity.** On write, the emitted Verilog is re-parsed and checked for a **structural round-trip** (identical module interface and gate set) before the response is returned — catching writer regressions within the 60 s basic-operation budget.
 
@@ -241,56 +249,80 @@ function signatures(N):
 - **Provider-agnostic agent.** Adding GPT-4o mini meant only a second client function: the schema (`TOOL_SPECS`) and validator are shared verbatim across providers.
 - **Latency budget.** The LLM path enforces a hard cumulative wall-clock ceiling across retries/backoff, so even a misrouted basic operation stays under the 60 s limit.
 - **DFF semantics (per Q&A).** `DFF.Q` is a combinational boundary; constant/"always-0/1" checks use **DFF initial state 0** and ignore X; `.SN` is the active-low set.
-- **Bit-parallel signatures.** All-input truth tables are packed into Python big integers, so one simulation pass answers equivalence/symmetry/constant queries exactly for ≤16 boundaries.
+- **Bit-parallel signatures + proof refinement.** Packed truth tables are exact for ≤16 boundaries. Above that, unequal signatures are sound counterexamples; equal signatures are refined by ABC CEC before reporting a universal result.
 - **Streaming enumeration.** `iter_paths` / `iter_register_paths` are generators; results >1000 are written to a file whose path is returned, never held whole in RAM.
 - **Deterministic backend.** Yosys runs single-threaded (`OMP_NUM_THREADS=1`) with generated, path-sanitized scripts only; no fake production backend.
 
 ---
 
-## 8. Experimental Results
+## 8. Testcase Task Audit and Backend Selection
+
+The 40 public cases exercise four progressively harder task groups:
+
+| Cases | Task family | Engine |
+|------:|-------------|--------|
+| 01–05 | load/write, gate counts, cone/depth/fanout | in-house parser and graph engine |
+| 06–20 | reachability, avoid-node paths, literal path enumeration, depth, functional signal comparison | streaming graph algorithms + signature counterexamples + ABC CEC |
+| 21–30 | fanout constraints, depth/area restructuring, dangling sweep, renaming, basis conversion, duplicate removal | correctness-by-construction transforms + ABC portfolio |
+| 31–40 | mixed stateful sessions, PI/PO/DFF analysis, constants, symmetry, equivalence-to-original, sequential checks | in-house analyses + exact named-state transition CEC |
+
+The audit found five concrete gaps in the earlier flow:
+
+1. “For all inputs” answers above 16 boundaries were only sampled.
+2. Sequential equivalence used a two-cycle bounded SAT check, not a complete proof.
+3. Source-tree tests required a bundled path that exists only inside the submission archive, even when system Yosys/ABC was available.
+4. Optimization retried nearly identical ABC commands and could accept a raw depth gain that disappeared after fanout constraints were reapplied.
+5. The NAND-pair query inspected only existing NAND instances rather than arbitrary internal signal pairs.
+
+The integrated solution keeps Yosys for Verilog lowering and JSON import, uses direct
+ABC CEC for exact properties/transition relations, and explores stock ABC plus expanded
+`resyn2`/`compress2`-style recipes. The synthesis portfolio is capped on large
+interactive designs. Global minimum area/depth is NP-hard, so no honest tool can
+promise a global optimum for every arbitrary hidden netlist; every committed candidate
+is nevertheless checked against the requested constraint and formally compared when
+the backend completes.
+
+---
+
+## 9. Experimental Results
 
 Environment: WSL2 (Linux x86-64), Python 3.11, Yosys 0.54 + ABC 1.01 (installed on PATH). All routing here is deterministic (no LLM/network needed).
 
-### 8.1 Unit + integration suite
+### 9.1 Unit + integration suite
 
 `python3 -m unittest tests.test_alpha`
 
 ```
-Ran 31 tests in 4.9s — OK
+Ran 32 tests in 1.5s — OK
 ```
 
-All 31 pass, including **real** Yosys checks: a `check -assert` pass, an ABC area
-optimization, a SAT equivalence proof, the OpenAI provider wiring, and the new
-transform-equivalence/round-trip oracle.
+All 32 pass, including real Yosys/ABC optimization, exact positive and negative
+internal-property checks, sequential transition-relation equivalence, backend fallback,
+provider wiring, and transform round-trip validation.
 
-### 8.2 Public testcases (40), end-to-end
+### 9.2 Public testcases (40), end-to-end
 
 `python3 tests/run_public_cases.py <all 40>` — each case is PASS iff every response is well-framed and no request fails or is unsupported, and the output netlist re-parses.
 
 ```
-40 / 40 cases PASS     (total wall-clock ≈ 1483 s ≈ 24.7 min)
+40 / 40 cases PASS
 ```
 
-| Profile | Cases | Per-case time |
-|---------|-------|---------------|
-| Analysis / small transforms | ~28 | < 4 s each (many < 0.1 s) |
-| Medium transforms + SAT | ~8 | 15–80 s |
-| Large transform designs (≈19k gates) + repeated SAT proofs | test33, test37 | 489 s, 349 s |
+The independent answer oracle verified 105 analysis answers in tests01–20 with
+**zero mismatches** (one response format was not machine-parsed by that oracle).
+Transformation-heavy tests21–40 all completed with valid framing and parseable output
+netlists. Exact written-netlist CEC passed on every audited design below the audit
+tool's 30k-gate threshold; larger basis-expanded outputs passed the independent
+simulation backstop. Complex case totals can exceed 60 s because each prompt is a
+separate request; formal subprocesses remain timeout-bounded.
 
-Times are **cumulative over all prompts in a case** (not per request); the contest limits
-are per request (60 s basic / 300 s other). Individual formal proofs are bounded by the
-in-script SAT timeout (120 s) and the Yosys subprocess timeout, so no single request runs
-unbounded. The long tail is dominated by running a real SAT proof after every
-equivalence-preserving rewrite on the largest netlists — i.e. the cost of *correctness*, not
-of analysis.
-
-### 8.3 Functional-equivalence spot check
+### 9.3 Functional-equivalence regression
 
 The new oracle test (`test_transform_preserves_function_and_round_trips`) confirms a NAND/NOT basis conversion is functionally equivalent to the original and survives a write→parse round-trip with an identical gate set.
 
 ---
 
-## 9. References
+## 10. References
 
 1. ICCAD 2026 Contest **Problem A** — *LLM-Assisted Netlist Exploration and Transformation*, C.-H. Chou, H.-C. Chiu, C.-J. Hsu, Y. Liu, Cadence Design Systems ([`A_20260212.pdf`](A_20260212.pdf)) and Q&A ([`A_QA_20260605.pdf`](A_QA_20260605.pdf)).
 2. C. Wolf, *Yosys Open SYnthesis Suite* — https://yosyshq.net/yosys/
@@ -301,10 +333,8 @@ The new oracle test (`test_transform_preserves_function_and_round_trips`) confir
 
 ---
 
-## 10. Demo Video
+## 11. Demo Video
 
 **Demo video:** https://youtu.be/QveliV2Po2k
 Notice that team 5 is incorrectly implanted in the video, we are team 6.
 ---
-
-

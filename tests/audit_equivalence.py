@@ -4,7 +4,7 @@
 Runs each named testcase end-to-end and checks that the written output netlist is
 functionally equivalent to the originally loaded input — the contest's hardest
 requirement ("no unintended functional change" => zero credit if violated). Uses a
-Yosys SAT proof when feasible, falling back to the bit-parallel simulator.
+ABC CEC/formal proof when feasible, falling back to the bit-parallel simulator.
 
 Usage:
   python3 tests/audit_equivalence.py test28 test40
@@ -42,7 +42,7 @@ def audit(case: str):
     if available and len(final.gates) <= 30000:
         try:
             result = engine.equivalent(original, final)
-            return ("EQUIV" if result.ok else "NOT-EQUIV"), "yosys-sat"
+            return ("EQUIV" if result.ok else "NOT-EQUIV"), "abc-cec/formal"
         except YosysError:
             pass
     ok, mode = equivalent_outputs(original, final)
