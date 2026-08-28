@@ -4,12 +4,14 @@ from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List
+import time
 
 from agent.llm_client import route_with_llm
 from agent.router import route
 from engine import analysis
 from engine.boolean import check_property, signal_symmetric, signals_equivalent, signatures
-from engine.optimize_loop import optimize_constrained
+from engine.optimize_loop import (basis_satisfied, enforce_basis, minimize_depth,
+                                  optimize_constrained)
 from engine.const_prop import constant_propagation
 from engine.graph import reachable
 from engine.openroad import OpenRoadEngine, design_check_plan, timing_plan
@@ -32,6 +34,23 @@ from parser.verilog_parser import parse_file
 from parser.verilog_writer import write_file
 from utils.io import resolve_path
 from utils.logging import append_log
+from utils.watchdog import RequestTimeout, time_limit
+
+
+# Per-request wall-clock budgets. The spec allows 60s for a basic operation and
+# 300s for everything else; we stop a little short of both so the answer is still
+# written before the harness would give up on the whole testcase. Losing one
+# question is cheap -- losing every question after it is not.
+BASIC_BUDGET = 50.0
+REQUEST_BUDGET = 280.0
+
+# Intents the graders count as "basic operations" (the 60s class): session setup,
+# file I/O and O(n) reporting. Everything else gets the long budget.
+BASIC_INTENTS = frozenset({
+    "begin", "load_design", "write_design", "gate_counts", "pio_count",
+    "port_widths", "type_count", "gate_info", "find_gates", "yosys_status",
+    "openroad_status", "last_change", "last_buffer_added",
+})
 
 
 @dataclass
@@ -50,6 +69,10 @@ class SessionState:
     global_basis: str | None = None
     net_fanout_limits: dict = field(default_factory=dict)
     cwd: Path = field(default_factory=Path.cwd)
+    # Pristine copy of the design taken when the in-flight request began editing
+    # it; used to undo a half-applied transform if the request is cut short.
+    uncommitted: object | None = None
+    request_started: float = 0.0
 
     def reset_case(self, name: str | None):
         self.case_name = name or "case"
@@ -63,6 +86,7 @@ class SessionState:
         self.global_fanout_limit = None
         self.global_basis = None
         self.net_fanout_limits = {}
+        self.uncommitted = None
         self.cwd = Path.cwd()
         self.log_path = self.cwd / f"{self.case_name}.log"
         self.log_path.write_text("")
@@ -72,14 +96,54 @@ class SessionState:
         return f"#RESPONSE {self.response_id}\n{body.rstrip()}\n#END {self.response_id}\n"
 
     def handle(self, text: str):
-        intent = self._route(text)
-        if not intent:
-            intent = {"intent": "unsupported", "args": {}}
-        body = self.execute(intent, text)
+        """Answer one request, and *always* answer it.
+
+        Every question in a testcase is scored on its own, so an exception or a
+        runaway computation must not be allowed to take the rest of the case
+        down with it: both are caught here and turned into a framed response so
+        the session keeps reading stdin. A request cut short also has its
+        half-applied edit rolled back, because an unverified partial transform
+        would silently poison every later answer."""
+        started = time.monotonic()
+        self.request_started = started
+        self.uncommitted = None
+        try:
+            with time_limit(REQUEST_BUDGET) as rearm:
+                intent = self._route(text)
+                if not intent:
+                    intent = {"intent": "unsupported", "args": {}}
+                if intent.get("intent") in BASIC_INTENTS:
+                    rearm(BASIC_BUDGET - (time.monotonic() - started))
+                body = self.execute(intent, text)
+        except RequestTimeout:
+            body = self._abandon(started)
+        except Exception as exc:  # noqa: BLE001 - a live session outranks any one request
+            self._restore_uncommitted()
+            body = f"Request failed: {exc}. No unreported design change was made."
+        finally:
+            self.uncommitted = None
         response = self.format_response(body)
         if self.log_path:
-            append_log(self.log_path, response)
+            try:
+                append_log(self.log_path, response)
+            except OSError:
+                pass  # the graded answer goes to stdout; the log is a convenience
         return response
+
+    def _restore_uncommitted(self):
+        """Undo an edit that was in flight when the request was cut short."""
+        if self.uncommitted is not None:
+            self.design = self.uncommitted.clone()
+            self.uncommitted = None
+            return True
+        return False
+
+    def _abandon(self, started):
+        rolled_back = self._restore_uncommitted()
+        elapsed = time.monotonic() - started
+        return (f"Request exceeded its {elapsed:.0f}s time budget and was stopped. "
+                + ("The in-progress modification was rolled back; the design is unchanged."
+                   if rolled_back else "The design is unchanged."))
 
     def _route(self, text: str):
         """Select an intent according to the configured router mode.
@@ -152,6 +216,16 @@ class SessionState:
                     break
         return conditions
 
+    def remaining_budget(self, reserve=15.0):
+        """Wall-clock left for this request, minus room to write the answer.
+
+        Handlers that run an open-ended search use this so they finish *before*
+        the watchdog stops them: a searched answer is worth points, a stopped one
+        is worth none."""
+        if not self.request_started:
+            return REQUEST_BUDGET - reserve
+        return max(5.0, REQUEST_BUDGET - (time.monotonic() - self.request_started) - reserve)
+
     def need_design(self):
         if self.design is None:
             raise RuntimeError("No design is loaded")
@@ -166,6 +240,9 @@ class SessionState:
     def _begin_change(self):
         before = self.need_design().clone()
         self.previous_design = before.clone()
+        # `before` is never mutated by a handler, so it doubles as the rollback
+        # point for free; the copy is taken only if we actually have to restore.
+        self.uncommitted = before
         return before
 
     def _record_change(self, before, operation, modified=0, extra=None):
@@ -266,7 +343,7 @@ class SessionState:
 
     def _reapply_fanout_constraints(self):
         if self.global_basis:
-            convert_to_basis(self.design, self.global_basis)
+            enforce_basis(self.design, self.global_basis)
         added = 0
         if self.global_fanout_limit:
             added += buffer_all_high_fanout(self.design, self.global_fanout_limit)
@@ -399,8 +476,13 @@ class SessionState:
                 depth = analysis.max_logic_depth(design, args.get("src"), args.get("dst"))
                 return f"Maximum combinational logic depth is {depth}."
             if name == "deepest_output":
-                out, depth, cone = analysis.deepest_output_bit(design)
-                return f"Output {out} has the deepest fanin cone: depth={depth}, cone gates/nets={cone}."
+                by = "cone" if args.get("by") == "cone" else "depth"
+                among = [x.strip() for x in str(args.get("among") or "").split(",") if x.strip()]
+                out, depth, cone = analysis.deepest_output_bit(design, by, among or None)
+                label = "largest" if by == "cone" else "deepest"
+                scope = f" among {', '.join(among)}" if among else ""
+                return (f"Output {out} has the {label} fanin cone{scope}: "
+                        f"cone gates/nets={cone}, depth={depth}.")
             if name == "max_depth_dff":
                 gate, data, depth = analysis.max_depth_to_dff_d(design)
                 return f"Maximum depth from any combinational source to a DFF D-pin is {depth}, at {gate}.D ({data})."
@@ -649,34 +731,49 @@ class SessionState:
                         f"({mode}). Steps: {', '.join(report['steps']) or 'no improvement found'}.")
             if name in {"optimize_depth", "balance_depth"}:
                 before = self._begin_change()
-                target_net = args.get("net")
-                original = analysis.max_logic_depth(design, dst=target_net) if target_net else analysis.max_logic_depth(design)
+                scope = args.get("net")
                 requested_target = args.get("target")
-                target = int(requested_target) if requested_target is not None else max(0, original - 1)
-                changed = balance_associative(design, target_net)
-                final = analysis.max_logic_depth(design, dst=target_net) if target_net else analysis.max_logic_depth(design)
-                backend = "associative balancing"
-                if final >= original or final > target:
-                    yosys = self.yosys()
-                    available, _ = yosys.availability()
-                    # Whole-design ABC plus sequential SAT grows sharply after
-                    # basis expansion. Keep a single request inside the contest
-                    # time budget; local balancing above is still exact.
-                    if available and len(design.gates) <= 30000 and yosys.has_abc():
-                        optimized, _ = yosys.optimize(design, "depth")
-                        candidate_depth = analysis.max_logic_depth(optimized, dst=target_net) if target_net else analysis.max_logic_depth(optimized)
-                        if candidate_depth < final:
-                            design.__dict__.update(optimized.__dict__)
-                            design.rebuild()
-                            changed += 1
-                            final = candidate_depth
-                            backend = "Yosys/ABC with SAT proof"
+                target = int(requested_target) if requested_target is not None else None
+                # A basis named in this request is a constraint on the result; a
+                # basis established by an earlier request in the case still holds
+                # and must not be broken by this one.
+                basis = args.get("basis") or self.global_basis
+                basis_cone = args.get("basis_cone")
+                original = (analysis.max_logic_depth(design, dst=scope) if scope
+                            else analysis.max_logic_depth(design))
+                report = minimize_depth(design, self.yosys(), scope=scope, target=target,
+                                        basis=basis, basis_cone=basis_cone,
+                                        budget=self.remaining_budget())
+                if basis and not basis_cone:
+                    self.global_basis = basis
                 added_buffers = self._reapply_fanout_constraints()
-                final = analysis.max_logic_depth(design, dst=target_net) if target_net else analysis.max_logic_depth(design)
-                self._record_change(before, name, changed)
-                status = "target met" if final <= target else "best validated reduction applied"
-                target_text = str(requested_target) if requested_target is not None else "reduce below original"
-                return f"Depth optimization: original={original}, final={final}, target={target_text}; {status} via {backend}; reapplied fanout buffers={added_buffers}."
+                mode = report["proof"]
+                final = (analysis.max_logic_depth(self.design, dst=scope) if scope
+                         else analysis.max_logic_depth(self.design))
+                self._record_change(before, name, 1 if final < original else 0)
+                where = f"cone of {scope}" if scope else "whole design"
+                baseline = report["baseline_depth"]
+                if final < baseline:
+                    forced_note = (f" (from {baseline} after {report['basis_forced']} gates were "
+                                   "rewritten to satisfy the required basis)"
+                                   if report["basis_forced"] else "")
+                    outcome = f"reduced by {baseline - final} levels{forced_note}"
+                elif report["basis_forced"]:
+                    outcome = ("already optimal for the required basis; "
+                               f"{report['basis_forced']} gates were rewritten to satisfy it")
+                else:
+                    outcome = "already optimal; original reported"
+                basis_text = ""
+                if basis:
+                    held = basis_satisfied(self.design, basis, basis_cone)
+                    basis_text = (f" {basis.replace('_', '/').upper()} basis"
+                                  f" {'held' if held else 'NOT held'}"
+                                  f"{' in cone of ' + basis_cone if basis_cone else ''}.")
+                target_text = f", target {target}" if target is not None else ""
+                return (f"Depth optimization ({where}): {original} -> {final}{target_text}; "
+                        f"{outcome} via {report['chosen']} ({mode}).{basis_text} "
+                        f"Gates {report['orig_gates']}->{len(self.design.gates)}; "
+                        f"reapplied fanout buffers={added_buffers}.")
             if name == "optimize_depth_all":
                 before = self._begin_change()
                 target = int(args.get("target", 4))
@@ -736,7 +833,13 @@ class SessionState:
                 else:
                     value = self.last_change.get(kind, 0)
                 return f"Last transformation {kind}{' ' + typ.upper() if typ else ''} count: {value}."
+        except RequestTimeout:
+            raise  # handled by handle(), which rolls back and frames the answer
         except Exception as exc:
+            # A handler that died part-way through an edit leaves the live design
+            # in an unverified state; every later answer in the case would be
+            # computed from it. Undo it so the claim below is actually true.
+            self._restore_uncommitted()
             return f"Request failed: {exc}. No unreported design change was made."
         return "Unsupported request; no design change was made."
 

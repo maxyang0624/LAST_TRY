@@ -27,3 +27,9 @@ core
 # submission artifact (built by hand; contains bundled binaries)
 *.tar.gz
 cada1056_alpha.tar.gz
+
+# organizer-provided testcase release and locally built submission trees
+A_release_testcase_20260813/
+iccad_beta/
+iccad_final/
+iccada_beta/

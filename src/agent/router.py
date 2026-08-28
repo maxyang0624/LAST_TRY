@@ -70,6 +70,118 @@ def _conditions(text: str):
     return ",".join(pairs)
 
 
+
+# --- optimization requests -------------------------------------------------
+# The contest states the objective explicitly ("The cost function is ...") and
+# states any structural constraint separately ("ensuring the netlist remains
+# NAND and NOT only"). Parsing the two apart matters: the constraint names a
+# gate basis, but the *operation* being asked for is the optimization. Matching
+# on the basis alone turns "minimize depth, keep it NAND/NOT" into a rewrite
+# that is already satisfied -- a no-op that scores zero on the cost function.
+
+OPT_VERBS = ("optimize", "optimise", "optimization", "optimisation", "minimize",
+             "minimise", "reduce", "restructure", "rebalance", "balance", "shorten")
+
+DEPTH_WORDS = ("depth", "critical path", "logic level", "levels deep", "path length")
+
+_IDENT = r"([A-Za-z_][A-Za-z0-9_$]*(?:\[\d+\])?)"
+
+# A trailing constraint is introduced by one of these; splitting on them keeps a
+# cone named inside the constraint clause from being read as the cost's cone.
+_CLAUSE_SPLIT = re.compile(
+    r"\bwhile\b|\bensuring\b|\bensure\b|\bkeeping\b|\bkeep\b|\bmake sure\b|\bso that\b|[.;]",
+    re.I)
+
+
+def _cone_root(text: str):
+    """The net a request scopes itself to, e.g. 'the cone of n12[0]'."""
+    match = (re.search(r"\bcone of (?:the )?(?:output |signal |net |wire )?" + _IDENT, text, re.I)
+             or re.search(r"\boutput " + _IDENT, text, re.I))
+    return match.group(1) if match else None
+
+
+def _basis(text: str):
+    """The gate basis a phrase restricts the netlist to, if it names one.
+
+    Ordered longest-first: the standalone word 'and' inside 'NAND and NOT' must
+    not be mistaken for the AND/NOT basis."""
+    l = text.lower()
+    if re.search(r"\bnand\b[^.]{0,24}\bnot\b|\bnand\s*/\s*not\b|nand[- ]only", l):
+        return "nand_not"
+    if re.search(r"\bnor\b[^.]{0,24}\bnot\b|\bnor\s*/\s*not\b|nor[- ]only", l):
+        return "nor_not"
+    if re.search(r"\band\b[^.]{0,10}\bor\b[^.]{0,10}\bnot\b", l):
+        return "and_or_not"
+    if re.search(r"\band\b[^.]{0,24}\bnot\b|\band\s*/\s*not\b", l):
+        return "and_not"
+    return None
+
+
+def _basis_constraint(text: str):
+    """(basis, cone) for a 'keep it NAND/NOT only' clause, or (None, None).
+
+    The cone is the scope the basis must hold over -- often a different scope
+    from the one being optimized."""
+    for clause in _CLAUSE_SPLIT.split(text):
+        basis = _basis(clause)
+        if not basis:
+            continue
+        lowered = clause.lower()
+        if "cone" not in lowered and re.search(r"\b(netlist|design|entire|whole)\b", lowered):
+            return basis, None
+        return basis, _cone_root(clause)
+    return None, None
+
+
+def _cost_function(text: str):
+    """(objective, cone) from the explicit 'The cost function is ...' clause."""
+    match = re.search(r"cost function is (?:the )?([^.;]+)", text, re.I)
+    if not match:
+        return None, None
+    clause = match.group(1)
+    cone = _cone_root(clause)
+    lowered = clause.lower()
+    if "gate count" in lowered or "number of gates" in lowered or "area" in lowered:
+        return "gates", cone
+    if "depth" in lowered or "level" in lowered:
+        return "depth", cone
+    return None, cone
+
+
+def _route_optimization(s: str, l: str):
+    """Route a cost-function optimization request, or return None."""
+    if not any(verb in l for verb in OPT_VERBS):
+        return None
+    objective, cost_cone = _cost_function(s)
+    if "for each output with depth greater than" in l:
+        return {"intent": "optimize_depth_all", "args": {"target": _limit(s)}}
+    if objective != "depth" and not any(word in l for word in DEPTH_WORDS):
+        return None
+    target = _limit(s, None)
+    if target is not None and ("gate count" in l or ("gate" in l and "minim" in l)):
+        return {"intent": "optimize_constrained", "args": {
+            "cone_of": cost_cone or (_cone_root(s) if "cone" in l else None),
+            "target": target,
+            "minimize": True,
+        }}
+    basis, basis_cone = _basis_constraint(s)
+    scope = cost_cone
+    if scope is None and "cone" in l and basis_cone is None:
+        scope = _cone_root(s)
+    if scope is None and objective is None:
+        # No cost-function clause to scope the objective, so an explicitly named
+        # signal ("restructure n10 to a target depth of 4") is the scope. With a
+        # cost clause present it is authoritative and a bare net is ignored.
+        named = [n for n in _nets(s) if n != basis_cone]
+        scope = named[-1] if named else None
+    return {"intent": "optimize_depth", "args": {
+        "net": scope,
+        "target": target,
+        "basis": basis,
+        "basis_cone": basis_cone,
+    }}
+
+
 def route(text: str, config=None):
     s = text.strip()
     l = s.lower()
@@ -124,40 +236,37 @@ def route(text: str, config=None):
         return {"intent": "simplify_nand", "args": {}}
     if "simplify" in l and ("constant" in l or "reported" in l) and "gate" in l:
         return {"intent": "simplify_constants", "args": {"type": _gate_type(s)}}
+    # Before the basis rewrites: a request that names a basis *and* asks for an
+    # optimization is an optimization with a constraint, not a rewrite.
+    optimization = _route_optimization(s, l)
+    if optimization:
+        return optimization
     if "xnor" in l and "nor" in l and any(word in l for word in ("convert", "replace", "rewrite")):
         return {"intent": "convert_basis", "args": {"basis": "nor_not", "only_type": "xnor"}}
     if ("xor" in l and "4-nand" in l) or ("xor" in l and "4 nand" in l):
         return {"intent": "convert_basis", "args": {"basis": "nand_not", "only_type": "xor"}}
     if "decompose" in l and "xor" in l and "and" in l and "or" in l:
         return {"intent": "convert_basis", "args": {"basis": "and_not", "only_type": "xor", "cone_of": nets[-1] if nets else None}}
+    # More specific than the whole-cone basis rules below: only the OR gates were
+    # named, so only they may be rewritten.
+    if "or gate" in l and "nand" in l and "not" in l and any(word in l for word in ("replace", "built", "rewrite")):
+        return {"intent": "replace_or", "args": {"cone_of": _cone_root(s) if "cone" in l else None}}
     if ("nand and not" in l or "nand/not" in l) and any(word in l for word in ("restructure", "remap", "only", "built")):
         return {"intent": "convert_basis", "args": {"basis": "nand_not", "cone_of": nets[-1] if "cone" in l and nets else None}}
     if ("nor and not" in l or "nor/not" in l) and any(word in l for word in ("restructure", "convert", "only")):
         return {"intent": "convert_basis", "args": {"basis": "nor_not", "cone_of": nets[-1] if "cone" in l and nets else None}}
     if ("and and not" in l or "and/not" in l) and any(word in l for word in ("reconstruct", "using only", "only")):
         return {"intent": "convert_basis", "args": {"basis": "and_not", "cone_of": nets[-1] if "cone" in l and nets else None}}
-    if "or gates" in l and "nand" in l and "not" in l and any(word in l for word in ("replace", "built")):
-        return {"intent": "replace_or", "args": {"cone_of": nets[-1] if nets else None}}
     if "back-to-back inverter" in l or "not followed by not" in l:
         return {"intent": "remove_double_not", "args": {}}
     if "inverter followed by buffer" in l:
         return {"intent": "replace_not_buf", "args": {}}
-    if any(word in l for word in ("dangling", "unused gates", "unused wires", "prune the netlist", "floating nodes", "do not contribute")) and any(word in l for word in ("remove", "trim", "prune", "delete")):
+    if any(word in l for word in ("dangling", "unused gate", "unused logic", "unused wire", "prune the netlist", "floating nodes", "do not contribute")) and any(word in l for word in ("remove", "trim", "prune", "delete", "eliminate")):
         return {"intent": "remove_dangling", "args": {}}
     if "structural duplicate" in l or ("functionally equivalent" in l and "merge" in l) or "redundant gates" in l:
         return {"intent": "optimize", "args": {}}
     if "reduce gate count" in l or "optimize gate count" in l:
         return {"intent": "optimize", "args": {"cone_of": nets[-1] if "cone" in l and nets else None}}
-    if "depth" in l and ("gate count" in l or ("gate" in l and "minim" in l)) and _limit(s, None) is not None:
-        return {"intent": "optimize_constrained", "args": {
-            "cone_of": nets[-1] if "cone" in l and nets else None,
-            "target": _limit(s),
-            "minimize": True,
-        }}
-    if "for each output with depth greater than" in l and "optimize" in l:
-        return {"intent": "optimize_depth_all", "args": {"target": _limit(s)}}
-    if ("depth" in l or "critical path" in l or "levels deep" in l) and any(word in l for word in ("optimize", "optimization", "reduce", "restructure", "minimize")):
-        return {"intent": "optimize_depth", "args": {"net": nets[-1] if nets else None, "target": _limit(s, None)}}
     if "rename gate" in l or "identifier of gate" in l:
         match = re.search(r"(?:rename gate|identifier of gate)\s+(\w+)\s+to\s+(\w+)", s, re.I)
         return {"intent": "rename_gate", "args": {"old": match.group(1), "new": match.group(2)}} if match else {"intent": "unsupported", "args": {}}
@@ -224,8 +333,16 @@ def route(text: str, config=None):
         return {"intent": "outputs_cone_size_gt", "args": {"threshold": _limit(s)}}
     if any(phrase in l for phrase in ("maximum logic depth", "maximum combinational depth", "maximum combinational logic depth", "longest combinational path depth", "critical path depth", "depth of the cone", "maximum depth")):
         return {"intent": "max_depth", "args": {"src": nets[-2] if len(nets) >= 2 else None, "dst": nets[-1] if nets else None}}
-    if "deepest fanin" in l or "deepest fan-in" in l or "largest fanin cone" in l or "largest fan-in cone" in l:
-        return {"intent": "deepest_output", "args": {}}
+    if (re.search(r"(deepest|largest|biggest)\s+(fanin|fan-in)(\s+logic)?\s+cone", l)
+            or re.search(r"(deepest|largest|biggest)\s+(logic\s+)?cone", l)):
+        # "Which output (n7 or n8) has ..." narrows the comparison to a shortlist.
+        inside = s[s.find("(") + 1:s.find(")")] if "(" in s and ")" in s else ""
+        listed = [n for n in re.findall(_IDENT, inside)
+                  if n.lower() not in {"or", "and", "vs", "versus"}]
+        return {"intent": "deepest_output", "args": {
+            "by": "cone" if ("largest" in l or "biggest" in l) else "depth",
+            "among": ",".join(listed) or None,
+        }}
 
     # Cone, connectivity, and reporting.
     if "number of each gate type in the cone" in l or "gate type in the cone" in l:

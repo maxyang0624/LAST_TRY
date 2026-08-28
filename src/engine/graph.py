@@ -36,9 +36,27 @@ def reachable(nl: Netlist, src: str, stop_at_dff: bool = True) -> set[str]:
     return seen
 
 
-def reverse_reachable(nl: Netlist, dst: str, stop_at_dff: bool = True) -> set[str]:
-    seen = {dst}
-    q = deque([dst])
+def cone_seeds(nl: Netlist, root: str, stop_at_dff: bool = True) -> List[str]:
+    """Where a traversal for "the cone of <root>" should start.
+
+    A register output has no combinational fan-in, so a cone rooted on one comes
+    back holding nothing but the register itself -- yet a request about "the
+    cone of output n11[0]" always means the logic that decides that output. Seed
+    the walk with the register's data pin too. Registers met deeper in stay
+    boundaries, keeping the Q&A rule that DFF.Q behaves as a primary input."""
+    driver = nl.driver(root)
+    if stop_at_dff and driver is not None and driver.type == "dff":
+        data = driver.port_map.get("D") or (driver.inputs[0] if driver.inputs else None)
+        if data:
+            return [root, data]
+    return [root]
+
+
+def reverse_reachable(nl: Netlist, dst: str, stop_at_dff: bool = True,
+                      through_root_dff: bool = False) -> set[str]:
+    seeds = cone_seeds(nl, dst, stop_at_dff) if through_root_dff else [dst]
+    seen = set(seeds)
+    q = deque(seeds)
     while q:
         n = q.popleft()
         for m in pred_nets(nl, n, stop_at_dff):

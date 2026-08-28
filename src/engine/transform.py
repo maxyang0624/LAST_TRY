@@ -131,7 +131,7 @@ def replace_not_buf_with_not(nl: Netlist):
 def replace_or_with_nand_not(nl: Netlist, cone_of: str | None = None):
     from .graph import reverse_reachable
     ng = NameGen(nl)
-    cone = reverse_reachable(nl, cone_of) if cone_of else None
+    cone = reverse_reachable(nl, cone_of, through_root_dff=True) if cone_of else None
     count = 0
     for g in list(nl.gates.values()):
         if g.type != "or" or len(g.inputs) < 2:
@@ -349,7 +349,7 @@ def convert_to_basis(nl: Netlist, basis: str, cone_of: str | None = None,
     allowed = {"nand_not", "nor_not", "and_not"}
     if basis not in allowed:
         raise ValueError(f"Unsupported basis: {basis}")
-    cone = reverse_reachable(nl, cone_of) if cone_of else None
+    cone = reverse_reachable(nl, cone_of, through_root_dff=True) if cone_of else None
     targets = [
         gate.name for gate in nl.gates.values()
         if gate.type != "dff"
@@ -484,7 +484,7 @@ def _to_and_not(nl, gate, typ, out, ins, ng):
 def balance_associative(nl: Netlist, cone_of: str | None = None):
     """Balance single-fanout AND/OR/XOR trees without changing gate count."""
     from .graph import reverse_reachable
-    cone = reverse_reachable(nl, cone_of) if cone_of else None
+    cone = reverse_reachable(nl, cone_of, through_root_dff=True) if cone_of else None
     changed = 0
     ng = NameGen(nl)
     for root_name in list(reversed(list(nl.gates))):

@@ -80,10 +80,13 @@ class YosysEngine:
             return False, f"Yosys executable not found: {self.config.yosys_binary}"
         return True, self.binary
 
-    def run_script(self, script: str, cwd: Path | None = None):
+    def run_script(self, script: str, cwd: Path | None = None, timeout: float | None = None):
+        """`timeout` overrides the configured ceiling for one call, so a caller
+        working against a request deadline can spend exactly what it has left."""
         available, reason = self.availability()
         if not available:
             raise YosysError(reason)
+        limit = max(1.0, min(timeout, self.config.yosys_timeout)) if timeout else self.config.yosys_timeout
         directory = Path(cwd or self.workdir)
         directory.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="cada_yosys_", dir=directory) as temp:
@@ -96,12 +99,12 @@ class YosysEngine:
                     text=True,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
-                    timeout=self.config.yosys_timeout,
+                    timeout=limit,
                     check=False,
                     env={**os.environ, "OMP_NUM_THREADS": "1"},
                 )
             except subprocess.TimeoutExpired as exc:
-                raise YosysError(f"Yosys timed out after {self.config.yosys_timeout}s") from exc
+                raise YosysError(f"Yosys timed out after {limit:.0f}s") from exc
             return YosysResult(proc.returncode == 0, proc.stdout.strip(), proc.returncode, script)
 
     def _write_design(self, design, path: Path):
@@ -135,7 +138,7 @@ class YosysEngine:
             ]) + "\n"
             return self.run_script(script, self.workdir)
 
-    def equivalent(self, before, after):
+    def equivalent(self, before, after, timeout: float | None = None):
         if before.module != after.module:
             return YosysResult(False, "Top module names differ", 1, "")
         # Purely combinational designs (no DFF) get a combinational SAT: the
@@ -150,7 +153,7 @@ class YosysEngine:
         # returning a counterexample input pattern on mismatch. Fall through to the
         # SAT flow only if cec is unavailable or inconclusive.
         if combinational:
-            cec = self._combinational_cec(before, after)
+            cec = self._combinational_cec(before, after, timeout)
             if cec is not None:
                 return cec
         prep = "proc; flatten; opt_clean" if combinational else "proc; flatten; async2sync; clk2fflogic; opt_clean"
@@ -183,7 +186,7 @@ class YosysEngine:
                 prep.replace("proc; flatten; ", ""),
                 sat_cmd,
             ]) + "\n"
-            return self.run_script(script, self.workdir)
+            return self.run_script(script, self.workdir, timeout)
 
     @staticmethod
     def _has_dff(design):
@@ -196,7 +199,7 @@ class YosysEngine:
         candidate = Path(self.binary).parent / "yosys-abc"
         return str(candidate) if candidate.is_file() and os.access(candidate, os.X_OK) else None
 
-    def _write_aiger(self, design, aig_path, work):
+    def _write_aiger(self, design, aig_path, work, timeout=None):
         source = work / (aig_path.stem + ".v")
         self._write_design(design, source)
         script = "\n".join([
@@ -205,11 +208,11 @@ class YosysEngine:
             "proc; flatten; aigmap",
             f"write_aiger {_safe_script_path(aig_path)}",
         ]) + "\n"
-        result = self.run_script(script, work)
+        result = self.run_script(script, work, timeout)
         if not result.ok or not aig_path.exists():
             raise YosysError("AIG export for cec failed")
 
-    def _combinational_cec(self, before, after):
+    def _combinational_cec(self, before, after, timeout=None):
         """Combinational equivalence via ABC `cec`. Returns a YosysResult, or None
         if ABC is unavailable / the result is inconclusive (caller falls back to SAT).
         Both designs share the same module interface, so the AIG port order matches."""
@@ -219,12 +222,13 @@ class YosysEngine:
         try:
             with tempfile.TemporaryDirectory(prefix="cada_cec_", dir=self.workdir) as temp:
                 temp = Path(temp)
-                self._write_aiger(before, temp / "gold.aig", temp)
-                self._write_aiger(after, temp / "gate.aig", temp)
+                self._write_aiger(before, temp / "gold.aig", temp, timeout)
+                self._write_aiger(after, temp / "gate.aig", temp, timeout)
                 proc = subprocess.run(
                     [abc, "-c", "cec gold.aig gate.aig"],
                     cwd=temp, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                    timeout=self.config.yosys_timeout, check=False,
+                    timeout=min(timeout, self.config.yosys_timeout) if timeout else self.config.yosys_timeout,
+                    check=False,
                     env={**os.environ, "OMP_NUM_THREADS": "1"},
                 )
         except (YosysError, subprocess.TimeoutExpired, OSError):
@@ -240,7 +244,7 @@ class YosysEngine:
         result = self.run_script("help abc\n")
         return result.ok and "No such command" not in result.output
 
-    def optimize(self, design, objective="area", opt_block=None, prove=True):
+    def optimize(self, design, objective="area", opt_block=None, prove=True, timeout=None):
         techmap = self.techmap_path()
         if techmap is None:
             raise YosysError("techmap.v not found for portable ABC mapping")
@@ -260,7 +264,7 @@ class YosysEngine:
                 "clean",
                 f"write_json {_safe_script_path(output)}",
             ]) + "\n"
-            result = self.run_script(script, self.workdir)
+            result = self.run_script(script, self.workdir, timeout)
             if not result.ok or not output.exists():
                 raise YosysError(result.output[-4000:] or "ABC optimization failed")
             optimized = netlist_from_yosys_json(json.loads(output.read_text()), design)

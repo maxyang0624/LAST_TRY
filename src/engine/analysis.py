@@ -16,7 +16,7 @@ def find_gates(nl: Netlist, type: str | None = None, name_contains: str | None =
     if name_contains:
         gates = [g for g in gates if name_contains in g.name]
     if cone_of:
-        nets = reverse_reachable(nl, cone_of)
+        nets = reverse_reachable(nl, cone_of, through_root_dff=True)
         gates = [g for g in gates if g.output in nets]
     return gates
 
@@ -26,7 +26,7 @@ def gate_type_counts(nl: Netlist):
 
 
 def fanin_cone(nl: Netlist, net: str, stop_at_dff: bool = True):
-    return reverse_reachable(nl, net, stop_at_dff)
+    return reverse_reachable(nl, net, stop_at_dff, through_root_dff=True)
 
 
 def fanout_cone(nl: Netlist, net: str, stop_at_dff: bool = True):
@@ -87,9 +87,18 @@ def depth_map(nl: Netlist, sources: set[str] | None = None, stop_at_dff: bool = 
     return depth, predecessor
 
 
-def deepest_output_bit(nl: Netlist):
-    vals = [(o, max_logic_depth(nl, dst=o), len(fanin_cone(nl, o))) for o in nl.outputs]
-    return max(vals, key=lambda x: (x[1], x[2], x[0])) if vals else (None, 0, 0)
+def deepest_output_bit(nl: Netlist, by: str = "depth", among=None):
+    """The winning output as (name, depth, cone size).
+
+    "Deepest cone" and "largest cone" are different questions -- one ranks by
+    logic levels, the other by how many nets the cone holds -- so the caller says
+    which. `among` restricts the comparison to the outputs a request named."""
+    outputs = [o for o in (among or nl.outputs) if o in nl.outputs] or list(nl.outputs)
+    vals = [(o, max_logic_depth(nl, dst=o), len(fanin_cone(nl, o))) for o in outputs]
+    if not vals:
+        return (None, 0, 0)
+    key = ((lambda x: (x[2], x[1], x[0])) if by == "cone" else (lambda x: (x[1], x[2], x[0])))
+    return max(vals, key=key)
 
 
 def gate_type_counts_in_cone(nl: Netlist, net: str):
