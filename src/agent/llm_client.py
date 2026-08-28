@@ -31,6 +31,8 @@ ROUTE_ATTEMPTS = 3
 
 GATE_TYPES = ["and", "or", "not", "nand", "nor", "xor", "xnor", "buf", "dff"]
 CONST_VALS = ["1'b0", "1'b1"]
+# "any" is for requests that accept either value ("with constant inputs (0 or 1)").
+CONST_FILTERS = ["1'b0", "1'b1", "any"]
 
 
 def _net(desc):
@@ -61,7 +63,8 @@ TOOL_SPECS = [
      {"type": {"type": "string", "enum": GATE_TYPES, "description": "Optional type filter; 'buf' for buffer."},
       "name_contains": _net("Optional substring that the instance name must contain."),
       "cone_of": _net("Optional output/net limiting the search to its fanin cone."),
-      "const": {"type": "string", "enum": CONST_VALS}}, []),
+      "const": {"type": "string", "enum": CONST_FILTERS,
+                "description": "Keep only gates with this constant input; 'any' for either 0 or 1."}}, []),
     ("replace_found_buffers_with_and", "Replace the buffers found by the most recent find_gates call with 2-input AND gates, connecting the extra input to a control signal.",
      {"ctrl": _net("Control signal name wired to the extra AND input.")}, []),
     ("insert_and_before_buffers", "Insert an AND gate before buffers (optionally only those whose name contains a substring), connecting the extra input to a control signal.",
@@ -90,8 +93,9 @@ TOOL_SPECS = [
      {"net": _net("The net whose transitive fan-in cone is listed.")}, ["net"]),
     ("reachable_gates", "List the gates reachable in the fan-out (transitive fan-out cone) of a given net or input.",
      {"net": _net("The net/input whose fan-out reachability is listed.")}, ["net"]),
-    ("constant_inputs", "List gates that have a constant input, optionally only those with a specific constant value.",
-     {"const": {"type": "string", "enum": CONST_VALS, "description": "Optional specific constant value."}}, []),
+    ("constant_inputs", "List gates that have a constant input, optionally restricted to one primitive type and/or one constant value.",
+     {"const": {"type": "string", "enum": CONST_FILTERS, "description": "Optional specific constant value; 'any' for either."},
+      "type": {"type": "string", "enum": GATE_TYPES, "description": "Optional primitive type filter."}}, []),
     ("signal_const", "Determine whether a signal is ALWAYS a constant value (0 or 1) regardless of all inputs.",
      {"net": _net("The signal/output to test."), "val": {"type": "string", "enum": CONST_VALS}}, ["net", "val"]),
     ("same_clock", "Determine whether two flip-flops are in the same clock domain.",

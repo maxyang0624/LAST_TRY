@@ -152,19 +152,95 @@ class AlphaTests(unittest.TestCase):
             {"intent": "find_gates", "args": {}},
         )[0], False)
 
-    def test_llm_semantic_mismatch_falls_back_to_reference(self):
+    def test_gate_type_is_not_confused_by_english_conjunctions(self):
+        """The words "and"/"or" occur in ordinary prose inside these prompts;
+        reading them as gate types answered the question about the wrong type."""
+        from agent.router import route
+        plan = route("List all NAND gates in this design with their input and output signals.")
+        self.assertEqual(plan["args"]["type"], "nand")
+        plan = route("Report any NAND gates with constant inputs (0 or 1) in this design.")
+        self.assertEqual(plan["args"]["type"], "nand")
+        self.assertEqual(plan["args"]["const"], "any")
+        plan = route("Report any OR gates with a constant 1 input in this design.")
+        self.assertEqual(plan["args"]["type"], "or")
+        self.assertEqual(plan["args"]["const"], "1'b1")
+
+    def test_reconnect_pin_target_is_the_signal_after_to(self):
+        """A lazy wildcard used to stop on the word "to" and reconnect the pin
+        to a net literally named "to"."""
+        from agent.router import route
+        plan = route("Try to reconnect input pin A of gate g0 to internal signal n24[0]. "
+                     "Ensure the design functionality does not change.")
+        self.assertEqual(plan["intent"], "reconnect_pin")
+        self.assertEqual(plan["args"], {"pin": "A", "gate": "g0", "net": "n24[0]"})
+
+    def test_depth_request_naming_a_basis_is_an_optimization(self):
+        """The basis is a constraint to hold, not the operation being requested;
+        matching the basis rule first made these prompts a scoring no-op."""
+        from agent.router import route
+        plan = route("Minimize the critical path depth of the design, ensuring the netlist "
+                     "remains AND and NOT only. Make sure nothing changes functionally. The "
+                     "cost function is the maximum logic depth of the final design; smaller "
+                     "is better.")
+        self.assertEqual(plan["intent"], "optimize_depth")
+        self.assertEqual(plan["args"]["basis"], "and_not")
+        self.assertIsNone(plan["args"]["basis_cone"])
+        plan = route("Optimize the depth of the cone of n12[0] while ensuring the cone of "
+                     "n12[0] maintains only NAND and NOT gates. The cost function is the "
+                     "depth of the cone of n12[0]; smaller is better.")
+        self.assertEqual(plan["intent"], "optimize_depth")
+        self.assertEqual(plan["args"]["net"], "n12[0]")
+        self.assertEqual(plan["args"]["basis"], "nand_not")
+        self.assertEqual(plan["args"]["basis_cone"], "n12[0]")
+        # A plain basis rewrite must still route to the rewrite.
+        plan = route("Remap the entire design to use only NAND and NOT gates. "
+                     "Make sure nothing changes functionally.")
+        self.assertEqual(plan["intent"], "convert_basis")
+
+    def test_llm_plan_wins_a_semantic_mismatch(self):
+        """The model reads the request; the regex router only recognizes the
+        phrasings we anticipated. With hidden prompts in the final evaluation
+        (Q&A A6.2), a disagreement must not hand the answer to the router."""
         from session import SessionState
         session = SessionState(Config({"router_mode": "llm_first"}))
-        wrong = {"intent": "type_count", "args": {"type": "and"},
-                 "planner": "llm-validated"}
-        with patch("session.route_with_llm", return_value=wrong):
+        proposed = {"intent": "type_count", "args": {"type": "and"},
+                    "planner": "llm-validated"}
+        with patch("session.route_with_llm", return_value=proposed):
             selected, audit = session._select_plan(
                 "Please count all the gates in this design and report the total count "
                 "broken down by gate type (AND, OR, NOT, NAND, NOR, XOR, XNOR, BUF, DFF)."
             )
-        self.assertEqual(selected["intent"], "gate_counts")
-        self.assertEqual(audit["semantic_verdict"], "mismatch-fallback")
+        self.assertEqual(selected["intent"], "type_count")
+        self.assertEqual(audit["semantic_verdict"], "schema-only")
         self.assertIn("intent mismatch", audit["semantic_detail"])
+
+    def test_mechanical_operations_keep_the_deterministic_plan(self):
+        """A hallucinated case name or file path corrupts every later answer in
+        the testcase, so the exact router still wins those three."""
+        from session import SessionState
+        session = SessionState(Config({"router_mode": "llm_first"}))
+        wrong = {"intent": "load_design", "args": {"path": "wrong_file.v"},
+                 "planner": "llm-validated"}
+        with patch("session.route_with_llm", return_value=wrong):
+            selected, audit = session._select_plan(
+                "Please load the design from the file test16.v located in the "
+                "directory testcase/test16/."
+            )
+        self.assertEqual(selected["args"]["path"], "test16.v")
+        self.assertEqual(audit["semantic_verdict"], "mismatch-overridden")
+
+    def test_llm_plan_used_when_the_router_has_no_reading(self):
+        """The hidden-prompt case: no regex rule matches, so the model's plan is
+        the only plan."""
+        from session import SessionState
+        session = SessionState(Config({"router_mode": "llm_first"}))
+        proposed = {"intent": "gate_counts", "args": {}, "planner": "llm-validated"}
+        with patch("session.route_with_llm", return_value=proposed):
+            selected, audit = session._select_plan(
+                "Give me a census of the primitives making up this circuit."
+            )
+        self.assertEqual(selected["intent"], "gate_counts")
+        self.assertEqual(audit["semantic_verdict"], "schema-only")
 
     def test_llm_matching_plan_is_selected_and_audited(self):
         from session import SessionState

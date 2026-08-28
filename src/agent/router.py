@@ -39,11 +39,43 @@ def _nets(text: str):
     ]
 
 
+# Longest-first: a bare-word scan must try NAND before AND and XNOR before NOR,
+# or every mention of the longer type also answers to the shorter one.
+_TYPE_SCAN_ORDER = ("xnor", "nand", "nor", "xor", "buffer", "dff", "buf", "and", "or", "not")
+_TYPE_QUALIFIED = re.compile(
+    r"\b(xnor|nand|nor|xor|buffer|buf|dff|and|or|not)[- ]?(?:gate|gates|instance|instances)\b")
+
+
 def _gate_type(text: str):
+    """The primitive type a request is about.
+
+    A type word directly qualifying "gate(s)" is unambiguous and is preferred:
+    scanning for bare words alone read the English "and" in "...with their input
+    and output signals" as an AND gate, and the "or" in "constant inputs (0 or
+    1)" as an OR gate, so a question about NAND gates was answered about a
+    different type entirely."""
     lower = text.lower()
-    for typ in GATE_TYPES:
-        if re.search(r"\b" + typ + r"(?:s|\s+gates?)?\b", lower):
+    match = _TYPE_QUALIFIED.search(lower)
+    if match:
+        return "buf" if match.group(1) == "buffer" else match.group(1)
+    for typ in _TYPE_SCAN_ORDER:
+        if re.search(r"\b" + typ + r"s?\b", lower):
             return "buf" if typ == "buffer" else typ
+    return None
+
+
+def _const_filter(lower: str):
+    """Which constant input a "report gates with a constant input" request means.
+
+    "any" covers the phrasings that accept either value -- "with constant inputs
+    (0 or 1)" -- which previously produced no filter at all, so the answer listed
+    every gate of that type instead of the ones actually tied to a constant."""
+    if "constant 0" in lower or "constant-0" in lower or "1'b0" in lower:
+        return "1'b0"
+    if "constant 1" in lower or "constant-1" in lower or "1'b1" in lower:
+        return "1'b1"
+    if "constant input" in lower or "constant inputs" in lower or "tied to constant" in lower:
+        return "any"
     return None
 
 
@@ -273,9 +305,19 @@ def route(text: str, config=None):
     if any(phrase in l for phrase in ("rename wire", "identifier of wire", "rename internal signal", "name of signal")) and " to " in l:
         match = re.search(r"(?:rename wire|identifier of wire|internal signal|name of signal)\s+([\w$\[\]]+)\s+to\s+([\w$\[\]]+)", s, re.I)
         return {"intent": "rename_net", "args": {"old": match.group(1), "new": match.group(2)}} if match else {"intent": "unsupported", "args": {}}
-    if "reconnect input pin" in l:
-        match = re.search(r"pin\s+(\w+).*?gate\s+(\w+).*?(?:signal\s+)?([A-Za-z_]\w*(?:\[\d+\])?)", s, re.I)
-        return {"intent": "reconnect_pin", "args": {"pin": match.group(1), "gate": match.group(2), "net": match.group(3)}} if match else {"intent": "unsupported", "args": {}}
+    if "reconnect" in l and "pin" in l:
+        # The target signal follows "to"; a lazy wildcard used to stop on the
+        # word "to" itself and reconnect the pin to a net literally named "to".
+        match = re.search(
+            r"pin\s+(\w+)\s+of\s+gate\s+(\w+)\s+to\s+"
+            r"(?:the\s+)?(?:internal\s+|new\s+|existing\s+)?(?:signal|net|wire|output)?\s*"
+            r"([A-Za-z_]\w*(?:\[\d+\])?)", s, re.I)
+        if not match:
+            match = re.search(r"gate\s+(\w+)\s+pin\s+(\w+)\s+to\s+(?:signal\s+)?([A-Za-z_]\w*(?:\[\d+\])?)", s, re.I)
+            if match:
+                return {"intent": "reconnect_pin", "args": {"gate": match.group(1), "pin": match.group(2), "net": match.group(3)}}
+            return {"intent": "unsupported", "args": {}}
+        return {"intent": "reconnect_pin", "args": {"pin": match.group(1), "gate": match.group(2), "net": match.group(3)}}
 
     # Equivalence and functional analysis.
     if "pre-transformation" in l and "equivalent" in l:
@@ -402,6 +444,6 @@ def route(text: str, config=None):
             "type": _gate_type(s),
             "name_contains": substring.group(1) if substring else None,
             "cone_of": nets[-1] if "cone" in l and nets else None,
-            "const": "1'b0" if "constant 0" in l else "1'b1" if "1'b1" in l or "constant 1" in l else None,
+            "const": _const_filter(l),
         }}
     return {"intent": "unsupported", "args": {}}
