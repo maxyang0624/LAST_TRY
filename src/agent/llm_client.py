@@ -18,6 +18,12 @@ DEFAULT_TIMEOUT = 30
 # through to the LLM, this keeps the whole request under the 60s basic-op budget.
 LLM_TOTAL_BUDGET = 45.0
 
+# The ceiling for requests on the 60s basic-operation clock. Routing is worth far
+# less than the answer: under a rate-limited endpoint the full budget above leaves
+# only ~15s to do the work, and writing the largest release netlist alone takes
+# ~36s. Callers that can tell the two classes apart pass this instead.
+LLM_BASIC_BUDGET = 20.0
+
 # Transient failures (rate limits / gateway errors) are retried with exponential
 # backoff so a single 429 does not silently drop the request onto the brittle
 # regex fallback. Backoff is capped so total added delay stays well within budget.
@@ -312,19 +318,23 @@ def _route_openai(config, text, timeout, deadline=None, context=None, temperatur
     return None
 
 
-def route_with_llm(config, text: str, timeout: int = DEFAULT_TIMEOUT, context: str | None = None):
+def route_with_llm(config, text: str, timeout: int = DEFAULT_TIMEOUT,
+                   context: str | None = None, budget: float | None = None):
     """Map a natural-language request onto one EDA tool call via the configured LLM.
 
     Both contest LLMs are supported and selected by the config's ``provider`` field
     (each is graded as a separate case): Anthropic Claude 4.5 Haiku and OpenAI
     GPT-4o mini. ``context`` carries optional short-term session memory (e.g. a
     summary of the previous transformation) so the otherwise-stateless planner can
-    route follow-up questions. Returns {"intent": name, "args": {...}} or None if no
+    route follow-up questions; ``budget`` caps the total wall-clock time this routing
+    decision may cost. Returns {"intent": name, "args": {...}} or None if no
     LLM is configured/reachable or the response could not be validated, in which case
     the caller falls back to the deterministic regex router.
     """
     provider = config.provider
-    deadline = time.monotonic() + LLM_TOTAL_BUDGET
+    budget = budget or LLM_TOTAL_BUDGET
+    deadline = time.monotonic() + budget
+    timeout = min(timeout, budget)
     if provider == "anthropic" and config.anthropic_key:
         call = _route_anthropic
     elif provider == "openai" and config.openai_key:

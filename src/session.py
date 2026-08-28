@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import List
 import time
 
-from agent.llm_client import route_with_llm
+from agent.llm_client import LLM_BASIC_BUDGET, route_with_llm
 from agent.router import route
 from agent.semantic_plan import compare_plans
 from engine import analysis
@@ -66,6 +66,18 @@ MECHANICAL_INTENTS = frozenset({"begin", "load_design", "write_design"})
 
 def ref_name_is_mechanical(reference):
     return bool(reference) and reference.get("intent") in MECHANICAL_INTENTS
+
+
+def ref_name_is_basic(reference):
+    """Whether the deterministic reading puts this request on the 60s clock.
+
+    write_design counts here even though it is excluded from BASIC_INTENTS: it is
+    off the short *answer* budget because losing the netlist is worse than
+    overrunning, but it is still a basic operation for deciding how long the
+    routing decision may take."""
+    if not reference:
+        return False
+    return reference.get("intent") in BASIC_INTENTS | {"write_design"}
 
 
 @dataclass
@@ -198,7 +210,11 @@ class SessionState:
             audit["selection_reason"] = "rules-first"
             return reference, audit
 
-        proposal = route_with_llm(self.config, text, context=context)
+        # The reference is already computed, so we know which clock this request
+        # is on before spending anything on the model. A basic operation has 60s
+        # in total and the work itself can take most of it, so cap routing tighter.
+        llm_budget = LLM_BASIC_BUDGET if ref_name_is_basic(reference) else None
+        proposal = route_with_llm(self.config, text, context=context, budget=llm_budget)
         audit["llm_proposal"] = proposal
         agreement, detail = compare_plans(reference, proposal)
         audit["semantic_detail"] = detail

@@ -197,6 +197,26 @@ class AlphaTests(unittest.TestCase):
                      "Make sure nothing changes functionally.")
         self.assertEqual(plan["intent"], "convert_basis")
 
+    def test_routing_budget_is_sized_by_the_request_clock(self):
+        """A basic operation has 60s in total and the work can take most of it --
+        writing the largest release netlist alone takes ~36s -- so a rate-limited
+        endpoint must not be allowed to spend 45s deciding which tool to call."""
+        from session import SessionState
+        from agent.llm_client import LLM_BASIC_BUDGET
+        session = SessionState(Config({"router_mode": "llm_first"}))
+        seen = []
+
+        def record(config, text, timeout=30, context=None, budget=None):
+            seen.append(budget)
+            return None
+
+        with patch("session.route_with_llm", record):
+            session._select_plan("Please write the current design to the output file out.v.")
+            session._select_plan("Verify functional equivalence between the current design "
+                                 "and the original loaded netlist.")
+        self.assertEqual(seen[0], LLM_BASIC_BUDGET)
+        self.assertIsNone(seen[1])
+
     def test_llm_plan_wins_a_semantic_mismatch(self):
         """The model reads the request; the regex router only recognizes the
         phrasings we anticipated. With hidden prompts in the final evaluation

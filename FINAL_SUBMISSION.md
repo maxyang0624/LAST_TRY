@@ -63,6 +63,12 @@ Both were traced to specific defects, and both are fixed here.
 
 These build on the audited LLM planning and ABC/BENCH proof engine merged from PR #1.
 
+9. **Routing is budgeted by the request's clock.** A basic operation has 60 s in total
+   and the work can take most of it, so a rate-limited endpoint gets 20 s to route it
+   rather than 45 s. Measured on the largest release design with a stalled endpoint, the
+   output write goes from 81.5 s (over the limit) to 56.7 s (inside it); requests on the
+   300 s clock keep the full routing budget.
+
 ## Verification
 
 `python3 -m unittest tests.test_alpha` — 43 tests, all pass.
