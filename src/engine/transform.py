@@ -173,6 +173,29 @@ def buffer_all_high_fanout(nl: Netlist, max_fanout: int):
     if max_fanout < 2:
         return 0
     nl.rebuild()
+
+    # Estimate how much logic remains after each load.  The most timing-critical
+    # loads should consume the original driver's scarce direct fanout slots;
+    # noncritical loads can tolerate the balanced buffer subtree.  Treat DFFs as
+    # endpoints, matching the engine's combinational-depth definition.
+    remaining_cache = {}
+
+    def remaining_depth(gate_name, visiting=None):
+        if gate_name in remaining_cache:
+            return remaining_cache[gate_name]
+        gate = nl.gates.get(gate_name)
+        if gate is None or gate.type == "dff":
+            return 1
+        visiting = set() if visiting is None else visiting
+        if gate_name in visiting:
+            return 1
+        visiting.add(gate_name)
+        successors = nl.fanouts.get(gate.output, []) if gate.output else []
+        tail = max((remaining_depth(name, visiting) for name in successors), default=0)
+        visiting.remove(gate_name)
+        remaining_cache[gate_name] = 1 + tail
+        return remaining_cache[gate_name]
+
     overloaded = {
         net: nl.load_pins(net)
         for net in list(nl.fanouts)
@@ -181,18 +204,27 @@ def buffer_all_high_fanout(nl: Netlist, max_fanout: int):
     ng = NameGen(nl)
     total = 0
     for net, loads in overloaded.items():
+        # Keep F-1 highest-criticality loads directly attached and reserve one
+        # driver slot for a balanced subtree containing every other load. This
+        # retains the hard fanout bound while avoiding needless buffer levels on
+        # the critical path.
+        loads = sorted(loads, key=lambda pin: remaining_depth(pin[0]), reverse=True)
+        direct_count = max_fanout - 1
+        buffered_loads = loads[direct_count:]
+        root_slots = max_fanout - direct_count
+
         # Build leaves first, then group their input pins under parent buffers
         # until the original net drives at most max_fanout loads.
         level = []
-        for start in range(0, len(loads), max_fanout):
+        for start in range(0, len(buffered_loads), max_fanout):
             out = ng.fresh_net()
             name = ng.fresh_gate("buf")
             nl.gates[name] = Gate("buf", name, out, [net])
             total += 1
             level.append((name, 0))
-            for gate_name, pin_index in loads[start:start + max_fanout]:
+            for gate_name, pin_index in buffered_loads[start:start + max_fanout]:
                 nl.gates[gate_name].set_input(pin_index, out)
-        while len(level) > max_fanout:
+        while len(level) > root_slots:
             parents = []
             for start in range(0, len(level), max_fanout):
                 out = ng.fresh_net()
@@ -251,6 +283,12 @@ def remove_double_not(nl: Netlist):
             if (g1 and g1.type == "not" and g1.inputs
                     and g1.name not in claimed and len(nl.load_pins(g1.output)) == 1):
                 source, mid, output = g1.inputs[0], g1.output, g2.output
+                # The intermediate inversion may itself be externally observed as
+                # a primary output while also feeding the second inverter.  In
+                # that case deleting g1 would leave that output undriven and is
+                # not an equivalence-preserving double-NOT collapse.
+                if mid in nl.outputs:
+                    continue
                 # Two pairs that share a net must not be collapsed in the same pass:
                 # applying one rewires/deletes the net the other captured as its
                 # source/sink (e.g. inverter chains of length >= 4), which silently

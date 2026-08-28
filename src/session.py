@@ -8,6 +8,7 @@ import time
 
 from agent.llm_client import route_with_llm
 from agent.router import route
+from agent.semantic_plan import compare_plans
 from engine import analysis
 from engine.boolean import check_property, signal_symmetric, signals_equivalent, signatures
 from engine.optimize_loop import (basis_satisfied, enforce_basis, minimize_depth,
@@ -109,7 +110,7 @@ class SessionState:
         self.uncommitted = None
         try:
             with time_limit(REQUEST_BUDGET) as rearm:
-                intent = self._route(text)
+                intent, _audit = self._select_plan(text)
                 if not intent:
                     intent = {"intent": "unsupported", "args": {}}
                 if intent.get("intent") in BASIC_INTENTS:
@@ -146,22 +147,67 @@ class SessionState:
                    if rolled_back else "The design is unchanged."))
 
     def _route(self, text: str):
+        """Compatibility wrapper returning only the selected executable plan."""
+        return self._select_plan(text)[0]
+
+    def _select_plan(self, text: str):
         """Select an intent according to the configured router mode.
 
-        rules_first (default): deterministic regex router, LLM only on a miss.
+        rules_first:             deterministic regex router, LLM only on a miss.
         llm_first:             LLM planner first, regex as the fallback.
         llm_only:              pure LLM tool-calling (experiment mode); no regex.
+
+        In LLM modes, a deterministic interpretation is also an independent
+        semantic reference. A schema-valid but semantically different LLM call
+        is never executed: llm_first falls back to the reference and llm_only
+        blocks it as unsupported.
         """
         mode = getattr(self.config, "router_mode", "rules_first")
         context = self._llm_context()
+        reference = route(text, self.config)
+        reference_valid = bool(reference and reference.get("intent") not in (None, "unsupported"))
+        audit = {
+            "router_mode": mode,
+            "reference": reference,
+            "llm_proposal": None,
+            "semantic_verdict": None,
+            "semantic_detail": None,
+            "selection_reason": None,
+        }
+
+        if mode == "rules_first" and reference_valid:
+            audit["semantic_verdict"] = "reference"
+            audit["semantic_detail"] = "deterministic plan selected before LLM"
+            audit["selection_reason"] = "rules-first"
+            return reference, audit
+
+        proposal = route_with_llm(self.config, text, context=context)
+        audit["llm_proposal"] = proposal
+        agreement, detail = compare_plans(reference, proposal)
+        audit["semantic_detail"] = detail
+
         if mode == "llm_only":
-            return route_with_llm(self.config, text, context=context)
-        if mode == "llm_first":
-            return route_with_llm(self.config, text, context=context) or route(text, self.config)
-        intent = route(text, self.config)
-        if not intent or intent.get("intent") in (None, "unsupported"):
-            intent = route_with_llm(self.config, text, context=context)
-        return intent
+            if proposal and agreement is not False:
+                audit["semantic_verdict"] = "match" if agreement else "schema-only"
+                audit["selection_reason"] = "validated LLM plan"
+                return proposal, audit
+            audit["semantic_verdict"] = "mismatch-blocked" if proposal else "unavailable"
+            audit["selection_reason"] = "llm-only mode blocked fallback"
+            return None, audit
+
+        if proposal and agreement is not False:
+            audit["semantic_verdict"] = "match" if agreement else "schema-only"
+            audit["selection_reason"] = "validated LLM plan"
+            return proposal, audit
+
+        if reference_valid:
+            audit["semantic_verdict"] = "mismatch-fallback" if proposal else "unavailable-fallback"
+            audit["selection_reason"] = "deterministic semantic reference"
+            return reference, audit
+
+        audit["semantic_verdict"] = "unavailable"
+        audit["selection_reason"] = "no validated plan"
+        return None, audit
 
     def _llm_context(self):
         """Short-term session memory handed to the LLM planner.
@@ -292,7 +338,8 @@ class SessionState:
         if available:
             try:
                 result = engine.equivalent(reference, self.need_design())
-                return result.ok, "Yosys SAT proof" if result.ok else "Yosys SAT found an unproven difference"
+                return result.ok, ("formal equivalence proof" if result.ok
+                                   else "formal checker found a difference")
             except YosysError as exc:
                 fallback, mode = verify_equiv(reference, self.need_design())
                 return fallback, f"{mode} fallback after Yosys error: {exc}"
@@ -300,7 +347,7 @@ class SessionState:
         return fallback, f"{mode} fallback (Yosys unavailable)"
 
     def _verify_transform(self, before):
-        """Confirm an applied transform with a Yosys SAT proof and roll back on a
+        """Confirm an applied transform with formal equivalence and roll back on a
         definitive disproof.
 
         Correctness is the most expensive thing to get wrong in this contest: any
@@ -316,9 +363,9 @@ class SessionState:
             try:
                 result = engine.equivalent(before, self.design)
                 if result.ok:
-                    return True, "Yosys SAT proof"
+                    return True, "formal equivalence proof"
                 self.design = before.clone()
-                return False, "Yosys SAT disproof; rolled back"
+                return False, "formal equivalence disproof; rolled back"
             except YosysError:
                 return True, "simulation (Yosys unavailable for proof)"
         return True, "simulation"
@@ -534,9 +581,34 @@ class SessionState:
                 return f"Boolean expression for {args['net']} written to {path} ({len(expression)} characters)."
             if name == "signal_equiv":
                 value, mode = signals_equivalent(design, args["a"], args["b"])
+                if value and mode != "exact":
+                    engine = self.yosys()
+                    if engine.availability()[0]:
+                        proof = engine.prove_signals_equivalent(
+                            design, self._resolve(args["a"]), self._resolve(args["b"])
+                        )
+                        if proof is not None:
+                            value, mode = proof.ok, "ABC CEC exact proof"
+                        else:
+                            mode = "signature; formal proof inconclusive"
+                elif not value and mode == "signature":
+                    mode = "simulation counterexample"
                 return f"Signals {args['a']} and {args['b']} are functionally equivalent: {'yes' if value else 'no'} ({mode})."
             if name == "symmetry":
                 value, mode = signal_symmetric(design, args["output"], args["a"], args["b"])
+                if value and mode != "exact":
+                    engine = self.yosys()
+                    if engine.availability()[0]:
+                        proof = engine.prove_symmetry(
+                            design, self._resolve(args["output"]),
+                            self._resolve(args["a"]), self._resolve(args["b"]),
+                        )
+                        if proof is not None:
+                            value, mode = proof.ok, "ABC CEC exact proof"
+                        else:
+                            mode = "signature; formal proof inconclusive"
+                elif not value and mode == "signature":
+                    mode = "simulation counterexample"
                 return f"Function at {args['output']} is symmetric in {args['a']} and {args['b']}: {'yes' if value else 'no'} ({mode})."
             if name == "property_check":
                 conditions = self._parse_conditions(args.get("condition", ""))
@@ -561,18 +633,92 @@ class SessionState:
                 value = vals.get(args["net"])
                 expected = 0 if args["val"] == CONST0 else (1 << width) - 1
                 answer = value == expected
-                return f"Signal {args['net']} is always {args['val']}: {'yes' if answer else 'no'} ({'exact' if exact else 'signature'} analysis, DFF initial state 0)."
+                mode = "exact" if exact else "signature"
+                if answer and not exact:
+                    engine = self.yosys()
+                    if engine.availability()[0]:
+                        proof = engine.prove_signal_constant(
+                            design, self._resolve(args["net"]), args["val"]
+                        )
+                        if proof is not None:
+                            answer, mode = proof.ok, "ABC CEC exact proof"
+                        else:
+                            mode = "signature; formal proof inconclusive"
+                elif not answer and not exact:
+                    mode = "simulation counterexample"
+                return f"Signal {args['net']} is always {args['val']}: {'yes' if answer else 'no'} ({mode} analysis, DFF initial state 0)."
             if name == "find_nand_pair":
                 target = args["target"]
                 vals, exact, width = signatures(design)
                 target_sig = vals.get(target)
                 candidates = []
+                formal_attempts = 0
+                formal_inconclusive = False
                 if target_sig is not None:
+                    mask = (1 << width) - 1
+                    required_ones = (~target_sig) & mask
+                    buckets = {}
                     for gate in design.gates.values():
-                        if gate.type == "nand" and vals.get(gate.output) == target_sig:
-                            candidates.append((gate.inputs[0], gate.inputs[1], gate.name))
-                return self._list_response(f"Signal pairs whose NAND is equivalent to {target}", candidates,
-                                           lambda row: f"({row[0]}, {row[1]}) via {row[2]} ({'exact' if exact else 'signature'})")
+                        signal = gate.output
+                        sig = vals.get(signal)
+                        if signal and sig is not None and (sig & required_ones) == required_ones:
+                            buckets.setdefault(sig, []).append(signal)
+                    signatures_list = list(buckets)
+                    engine = self.yosys()
+                    formal = engine.availability()[0]
+                    found = False
+                    max_formal_attempts = 8
+                    priority_pairs = []
+                    if target_sig == mask and 0 in buckets:
+                        priority_pairs.append((0, 0))
+                    if target_sig == 0 and mask in buckets:
+                        priority_pairs.append((mask, mask))
+
+                    def signature_pairs():
+                        yield from priority_pairs
+                        for i, sig_a in enumerate(signatures_list):
+                            for sig_b in signatures_list[i:]:
+                                if (sig_a, sig_b) not in priority_pairs:
+                                    yield sig_a, sig_b
+
+                    for sig_a, sig_b in signature_pairs():
+                        if ((~(sig_a & sig_b)) & mask) != target_sig:
+                            continue
+                        for a in buckets[sig_a]:
+                            for b in buckets[sig_b]:
+                                if exact:
+                                    candidates.append((a, b, "exact truth table"))
+                                    found = True
+                                    break
+                                if formal:
+                                    if formal_attempts >= max_formal_attempts:
+                                        formal_inconclusive = True
+                                        break
+                                    formal_attempts += 1
+                                    proof = engine.prove_nand_equivalent(
+                                        design, a, b, self._resolve(target)
+                                    )
+                                    if proof is None:
+                                        formal_inconclusive = True
+                                        break
+                                    if proof.ok:
+                                        candidates.append((a, b, "ABC CEC exact proof"))
+                                        found = True
+                                        break
+                            if found or formal_inconclusive:
+                                break
+                        if found or formal_inconclusive:
+                            break
+                response = self._list_response(
+                    f"Proven signal pairs whose NAND is equivalent to {target}", candidates,
+                    lambda row: f"({row[0]}, {row[1]}) ({row[2]})",
+                )
+                if formal_inconclusive and not candidates:
+                    response += (
+                        f" No pair was proven in the first {formal_attempts} "
+                        "signature-filtered formal candidates; exhaustive pair search was bounded."
+                    )
+                return response
             if name == "same_clock":
                 value = analysis.dffs_same_clock_domain(design, args["dff1"], args["dff2"])
                 return f"{args['dff1']} and {args['dff2']} share a clock domain: {'yes' if value else 'no'}."
@@ -678,7 +824,7 @@ class SessionState:
                 before = self._begin_change()
                 count = remove_double_not(design)
                 self._reapply_fanout_constraints()
-                ok, mode = self._verify_transform(before)
+                ok, mode = self._verify_transform(before) if count else (True, "no change")
                 if not ok:
                     count = 0
                 self._record_change(before, name, count)
@@ -708,6 +854,11 @@ class SessionState:
                 before = self._begin_change()
                 count, ok, mode = optimize_gate_count(design, args.get("cone_of"))
                 if ok:
+                    # Earlier testcase requests remain binding. Gate-count cleanup
+                    # can remove buffer trees (or their basis-mapped inverter
+                    # equivalents), so restore fanout/basis constraints before the
+                    # final proof and before committing the result.
+                    self._reapply_fanout_constraints()
                     ok, mode = self._verify_transform(before)
                 self._record_change(before, name, count if ok else 0)
                 return f"Applied {count if ok else 0} gate-count optimization changes. Equivalence {'passed' if ok else 'failed/rolled back'} ({mode})."
@@ -748,12 +899,24 @@ class SessionState:
                     self.global_basis = basis
                 added_buffers = self._reapply_fanout_constraints()
                 mode = report["proof"]
+                baseline = report["baseline_depth"]
                 final = (analysis.max_logic_depth(self.design, dst=scope) if scope
                          else analysis.max_logic_depth(self.design))
-                self._record_change(before, name, 1 if final < original else 0)
+                reverted = False
+                if final >= original and not report["basis_forced"]:
+                    # Reapplying a session-wide fanout or basis constraint can erase
+                    # the gain ABC just found. Never commit a "depth optimization"
+                    # that leaves the design no better than it started -- unless a
+                    # required basis forced the rewrite, in which case satisfying
+                    # the constraint outranks the cost.
+                    self.design = before.clone()
+                    self.design.rebuild()
+                    final, reverted = original, True
+                self._record_change(before, name, 0 if reverted or final >= original else 1)
                 where = f"cone of {scope}" if scope else "whole design"
-                baseline = report["baseline_depth"]
-                if final < baseline:
+                if reverted:
+                    outcome = "no validated improvement survived the session constraints; original kept"
+                elif final < baseline:
                     forced_note = (f" (from {baseline} after {report['basis_forced']} gates were "
                                    "rewritten to satisfy the required basis)"
                                    if report["basis_forced"] else "")
@@ -782,7 +945,7 @@ class SessionState:
                 yosys = self.yosys()
                 available, _ = yosys.availability()
                 if (analysis.outputs_with_depth_gt(design, target)
-                        and available and len(design.gates) <= 30000 and yosys.has_abc()):
+                        and available and len(design.gates) <= 8000 and yosys.has_abc()):
                     optimized, _ = yosys.optimize(design, "depth")
                     if len(analysis.outputs_with_depth_gt(optimized, target)) < len(analysis.outputs_with_depth_gt(design, target)):
                         design.__dict__.update(optimized.__dict__); design.rebuild(); changed += 1

@@ -180,7 +180,7 @@ def equivalent_outputs(a: Netlist, b: Netlist, samples: int = 256):
     uses), instead of running one scalar fixpoint per vector. For purely
     combinational designs the exhaustive case is a real proof; for sequential
     designs this is a DFF-init-0 combinational check and the session layer adds a
-    Yosys SAT proof, so a missed corner case cannot commit a bad edit on the graded
+    formal equivalence proof, so a missed corner case cannot commit a bad edit on the graded
     path."""
     inputs = sorted(set(a.inputs) | set(b.inputs))
     outputs = sorted(set(a.outputs) | set(b.outputs))

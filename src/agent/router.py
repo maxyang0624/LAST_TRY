@@ -261,7 +261,7 @@ def route(text: str, config=None):
         return {"intent": "remove_double_not", "args": {}}
     if "inverter followed by buffer" in l:
         return {"intent": "replace_not_buf", "args": {}}
-    if any(word in l for word in ("dangling", "unused gate", "unused logic", "unused wire", "prune the netlist", "floating nodes", "do not contribute")) and any(word in l for word in ("remove", "trim", "prune", "delete", "eliminate")):
+    if any(word in l for word in ("dangling", "unused gate", "unused logic", "unused wire", "prune the netlist", "floating nodes", "do not contribute")) and any(word in l for word in ("remove", "trim", "prune", "delete", "eliminate", "sweep")):
         return {"intent": "remove_dangling", "args": {}}
     if "structural duplicate" in l or ("functionally equivalent" in l and "merge" in l) or "redundant gates" in l:
         return {"intent": "optimize", "args": {}}
