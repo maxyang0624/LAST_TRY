@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+
 from pathlib import Path
 from typing import Iterable, List
 
@@ -67,4 +69,14 @@ def write_verilog(nl: Netlist) -> str:
 
 
 def write_file(nl: Netlist, path: str | Path) -> None:
-    Path(path).write_text(write_verilog(nl))
+    """Emit the netlist, replacing the target only once it is complete.
+
+    The output netlist is what later questions in the testcase are graded
+    against, so a run that is cut off part-way through must leave the previous
+    file intact rather than a truncated one. os.replace is atomic within a
+    filesystem, so the target is never observed half-written."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temp = target.with_name(target.name + ".partial")
+    temp.write_text(write_verilog(nl))
+    os.replace(temp, target)

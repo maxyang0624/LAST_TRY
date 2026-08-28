@@ -43,5 +43,43 @@ Both were traced to specific defects, and both are fixed here.
    primary input.
 4. **Formal checks are bounded by the request budget** instead of running unbounded, with
    the simulation-verified result standing when a proof cannot finish in time.
+5. **The model decides a plan disagreement, not the regex router.** The beta submission
+   executed the deterministic reference whenever it differed from the LLM's plan, which
+   makes the router authoritative on every prompt it happens to recognize. The final round
+   contains hidden prompts (Q&A A6.2), so the router is back to being a reference and a
+   fallback; it still wins for session setup and file I/O, where it is exact and a
+   hallucinated case name or path would void the whole testcase.
+6. **Three routing bugs that answered a different question than the one asked.** The
+   English "and"/"or" in ordinary prose was read as a gate type -- "List all NAND gates in
+   this design with their input and output signals" resolved to AND and returned nothing;
+   31 prompts in the 0813 release resolved to the wrong primitive. "With constant inputs
+   (0 or 1)" applied no filter at all and listed every gate of that type. And reconnect_pin
+   took the word "to" as its target signal.
+7. **Answers are written for the judge.** Scoring is LLM-as-a-judge on semantic
+   equivalence (Q&A A14.4), so a response like "Last transformation removed NAND count: 0"
+   is now "0 NAND gates were removed/eliminated by the constant propagation operation".
+8. **Atomic netlist writes**, and a write is never cut short by the basic-operation budget:
+   every later question in the case is graded against that file.
 
 These build on the audited LLM planning and ABC/BENCH proof engine merged from PR #1.
+
+## Verification
+
+`python3 -m unittest tests.test_alpha` — 43 tests, all pass.
+
+The packaged artifact was run against all 91 testcases of the 0813 release: **680 requests,
+every one answered, no failed or unsupported request**. Slowest single request 75 s against
+limits of 60 s (basic) and 300 s (other). Depth-optimization cases, where the alpha scored
+8.02 of a possible 40-ish:
+
+| case | depth before → after | | case | depth before → after |
+|---|---|---|---|---|
+| test22 | 41 → 25 | | test39 | 134 → 103 |
+| test23 | 33 → 19 | | test44 | 383 → 270 |
+| test24 | 25 → 21 | | test49 | 43 → 26 |
+| test27 | 54 → 29 | | test63 | 26 → 19 |
+| test31 | 58 → 41 | | test90 | 2 → 2 (already optimal) |
+
+test35 goes 35 → 37: its prompt requires the cone of n2281 to hold only AND/OR/NOT gates,
+and satisfying that hard requirement costs two levels that no candidate recovers. The
+constraint outranks the cost function.
